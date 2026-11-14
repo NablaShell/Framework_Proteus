@@ -6,7 +6,141 @@ use crate::config::{StepConfig, Value};
 use crate::context::ExecutionContext;
 use crate::error::{FrameworkError, Result};
 use crate::steps::StepExecutor;
+use std::io::Write;
 use std::process::{Command, Stdio};
+
+fn validate_process_name(name: &str) -> Result<&str> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return Err(FrameworkError::ProcessError(
+            "Process name must not be empty".to_string(),
+        ));
+    }
+    Ok(needle)
+}
+
+/// Ищет PID процесса по имени исполняемого файла (без учёта регистра).
+///
+/// Linux-реализация обходит `/proc/<pid>/comm` и `/proc/<pid>/exe`.
+#[cfg(target_os = "linux")]
+pub fn find_pid_by_name(name: &str) -> Result<Option<u32>> {
+    let needle = validate_process_name(name)?;
+
+    let entries = std::fs::read_dir("/proc").map_err(|e| {
+        FrameworkError::ProcessError(format!("Failed to enumerate /proc: {}", e))
+    })?;
+
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+
+        if process_matches_name(pid, needle) {
+            matches.push(pid);
+        }
+    }
+
+    matches.sort_unstable();
+    Ok(matches.into_iter().next())
+}
+
+/// Ищет PID процесса по имени исполняемого файла (без учёта регистра).
+///
+/// Windows-реализация использует снимок ToolHelp32:
+/// `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` и
+/// `Process32FirstW`/`Process32NextW`.
+#[cfg(target_os = "windows")]
+pub fn find_pid_by_name(name: &str) -> Result<Option<u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let needle = validate_process_name(name)?;
+    let mut snapshot = INVALID_HANDLE_VALUE;
+
+    // Снимок может кратковременно вернуть ERROR_BAD_LENGTH — повторяем.
+    for _ in 0..5 {
+        // SAFETY: CreateToolhelp32Snapshot не имеет небезопасных предусловий.
+        snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot != INVALID_HANDLE_VALUE && snapshot != 0 {
+            break;
+        }
+    }
+
+    if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
+        // SAFETY: GetLastError не требует предусловий.
+        let code = unsafe { GetLastError() };
+        return Err(FrameworkError::ProcessError(format!(
+            "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed (error {})",
+            code
+        )));
+    }
+
+    // SAFETY: PROCESSENTRY32W — POD-структура, zeroed допустим;
+    // dwSize обязателен перед вызовом Process32FirstW.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut found = None;
+    // SAFETY: snapshot валиден, entry корректно инициализирован.
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+
+    while has_entry {
+        if wide_to_string(&entry.szExeFile).eq_ignore_ascii_case(needle) {
+            found = Some(entry.th32ProcessID);
+            break;
+        }
+
+        // SAFETY: те же инварианты, что и для Process32FirstW.
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+
+    // SAFETY: снимок успешно создан и закрывается ровно один раз.
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+
+    Ok(found)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn find_pid_by_name(_name: &str) -> Result<Option<u32>> {
+    Err(FrameworkError::ProcessError(
+        "Process lookup is not supported on this platform".to_string(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn process_matches_name(pid: u32, needle: &str) -> bool {
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
+        if comm.trim().eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", pid)) {
+        if let Some(file_name) = exe.file_name() {
+            if file_name.to_string_lossy().eq_ignore_ascii_case(needle) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn wide_to_string(buffer: &[u16]) -> String {
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
 
 /// Шаг для запуска процесса (включая Python)
 pub struct SpawnProcessStep;
@@ -147,6 +281,20 @@ impl StepExecutor for RunPythonStep {
                     .collect::<Vec<String>>()
             })
             .unwrap_or_default();
+
+        let output_format = step.parameters.get("output_format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("text")
+            .trim()
+            .to_ascii_lowercase();
+        if output_format != "text" && output_format != "json" {
+            return Err(FrameworkError::StepError(format!(
+                "RunPython 'output_format' must be 'text' or 'json', got '{}'",
+                output_format
+            )));
+        }
+
+        let input_json = build_input_json(step, context)?;
         
         // Определяем интерпретатор
         let python = step.parameters.get("python")
@@ -169,11 +317,37 @@ impl StepExecutor for RunPythonStep {
         cmd.args(&args);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+
+        if let Some(json) = &input_json {
+            cmd.stdin(Stdio::piped());
+            cmd.env("PROTEUS_INPUT", json);
+        }
         
-        let output = cmd.output()
-            .map_err(|e| FrameworkError::ProcessError(
-                format!("Failed to run Python script: {}", e)
-            ))?;
+        let output = if let Some(json) = &input_json {
+            let mut child = cmd.spawn()
+                .map_err(|e| FrameworkError::ProcessError(
+                    format!("Failed to run Python script: {}", e)
+                ))?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(error) = stdin.write_all(json.as_bytes()) {
+                    // Скрипт может не читать stdin — это не ошибка шага.
+                    if error.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(FrameworkError::IoError(error));
+                    }
+                }
+            }
+
+            child.wait_with_output()
+                .map_err(|e| FrameworkError::ProcessError(
+                    format!("Failed to wait for Python script: {}", e)
+                ))?
+        } else {
+            cmd.output()
+                .map_err(|e| FrameworkError::ProcessError(
+                    format!("Failed to run Python script: {}", e)
+                ))?
+        };
         
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -191,10 +365,23 @@ impl StepExecutor for RunPythonStep {
                 format!("Python script failed with status: {}", output.status)
             ));
         }
+
+        let json_output = if output_format == "json" {
+            Some(serde_json::from_str::<serde_json::Value>(stdout.trim())
+                .map_err(|e| FrameworkError::StepError(format!(
+                    "Failed to parse Python stdout as JSON: {}", e
+                )))?)
+        } else {
+            None
+        };
         
         // Сохраняем вывод
         if let Some(store_as) = &step.store_as {
-            context.set_variable(store_as, Value::String(stdout));
+            if let Some(parsed) = &json_output {
+                context.set_variable(store_as, json_to_value(parsed));
+            } else {
+                context.set_variable(store_as, Value::String(stdout));
+            }
         }
         
         Ok(())
@@ -206,9 +393,169 @@ impl StepExecutor for RunPythonStep {
                 "RunPython step requires 'script' or 'script_path' parameter".to_string()
             ));
         }
+
+        if let Some(format) = step.parameters.get("output_format").and_then(|v| v.as_str()) {
+            let format = format.trim().to_ascii_lowercase();
+            if format != "text" && format != "json" {
+                return Err(FrameworkError::StepError(format!(
+                    "RunPython 'output_format' must be 'text' or 'json', got '{}'",
+                    format
+                )));
+            }
+        }
+
         Ok(())
     }
 }
+
+/// Сериализует выбранные переменные контекста в JSON-объект для Python.
+fn build_input_json(step: &StepConfig, context: &ExecutionContext) -> Result<Option<String>> {
+    let Some(raw) = step.parameters.get("input_vars") else {
+        return Ok(None);
+    };
+
+    let names: Vec<String> = match raw {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    FrameworkError::StepError(
+                        "RunPython 'input_vars' array must contain only strings".to_string(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Value::String(name) => vec![context.interpolate_string(name)],
+        _ => {
+            return Err(FrameworkError::StepError(
+                "RunPython 'input_vars' must be an array of names or a single name".to_string(),
+            ))
+        }
+    };
+
+    let names: Vec<String> = names
+        .into_iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    if names.is_empty() {
+        return Ok(None);
+    }
+
+    let mut object = serde_json::Map::new();
+    for name in names {
+        let value = context.get_variable(&name).map_err(|_| {
+            FrameworkError::StepError(format!(
+                "RunPython 'input_vars': variable '{}' is not defined",
+                name
+            ))
+        })?;
+        let json = serde_json::to_value(value).map_err(|e| {
+            FrameworkError::StepError(format!(
+                "RunPython 'input_vars': failed to serialize '{}': {}",
+                name, e
+            ))
+        })?;
+        object.insert(name, json);
+    }
+
+    let json = serde_json::to_string(&serde_json::Value::Object(object)).map_err(|e| {
+        FrameworkError::StepError(format!(
+            "RunPython 'input_vars': failed to build JSON payload: {}",
+            e
+        ))
+    })?;
+
+    Ok(Some(json))
+}
+
+fn json_to_value(value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(value) => Value::Boolean(*value),
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .map(Value::Integer)
+            .or_else(|| number.as_f64().map(Value::Float))
+            .unwrap_or(Value::Null),
+        serde_json::Value::String(value) => Value::String(value.clone()),
+        serde_json::Value::Array(items) => {
+            Value::Array(items.iter().map(json_to_value).collect())
+        }
+        serde_json::Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), json_to_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// Шаг для поиска PID процесса по имени исполняемого файла
+pub struct FindProcessStep;
+
+impl Default for FindProcessStep {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl FindProcessStep {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl StepExecutor for FindProcessStep {
+    fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
+        let process_name = step
+            .parameters
+            .get("name")
+            .or_else(|| step.parameters.get("process_name"))
+            .and_then(|value| value.as_str())
+            .map(|name| context.interpolate_string(name))
+            .ok_or_else(|| {
+                FrameworkError::StepError(
+                    "FindProcess step requires 'name' parameter".to_string(),
+                )
+            })?;
+
+        let pid = find_pid_by_name(&process_name)?.ok_or_else(|| {
+            FrameworkError::ProcessError(format!(
+                "Process '{}' is not running",
+                process_name
+            ))
+        })?;
+
+        println!(
+            "[PROCESS] Found '{}' with PID {}",
+            process_name, pid
+        );
+
+        if let Some(store_as) = &step.store_as {
+            context.set_variable(store_as, Value::Integer(pid as i64));
+        }
+
+        // Даём возможность связывать шаг с последующими memory/scan шагами.
+        context.set_variable("target_pid", Value::Integer(pid as i64));
+        context.set_variable("last_pid", Value::Integer(pid as i64));
+
+        Ok(())
+    }
+
+    fn validate(&self, step: &StepConfig) -> Result<()> {
+        if !step.parameters.contains_key("name")
+            && !step.parameters.contains_key("process_name")
+        {
+            return Err(FrameworkError::StepError(
+                "FindProcess step requires 'name' parameter".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 
 /// Шаг для остановки процесса
 pub struct KillProcessStep;
@@ -233,11 +580,125 @@ impl StepExecutor for KillProcessStep {
             }
             println!("[PROCESS] Sent SIGTERM to PID {}", pid);
         }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+
+            // SAFETY: TerminateProcess принимает валидный хендл, открытый с
+            // PROCESS_TERMINATE, и закрывается через CloseHandle на всех путях.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+                if handle == 0 {
+                    return Err(FrameworkError::ProcessError(format!(
+                        "OpenProcess(PROCESS_TERMINATE) failed for PID {}",
+                        pid
+                    )));
+                }
+
+                let result = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+
+                if result == 0 {
+                    return Err(FrameworkError::ProcessError(format!(
+                        "TerminateProcess failed for PID {}",
+                        pid
+                    )));
+                }
+            }
+            println!("[PROCESS] Terminated PID {}", pid);
+        }
         
         Ok(())
     }
     
     fn validate(&self, _step: &StepConfig) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::config::ActionType;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_run_python_input_vars_and_json_output() {
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            "script".to_string(),
+            Value::String(
+                "import json, sys\n\
+                 payload = json.load(sys.stdin)\n\
+                 print(json.dumps({'doubled': payload['answer'] * 2, 'pid': payload['pid']}))"
+                    .to_string(),
+            ),
+        );
+        parameters.insert(
+            "input_vars".to_string(),
+            Value::Array(vec![
+                Value::String("answer".to_string()),
+                Value::String("pid".to_string()),
+            ]),
+        );
+        parameters.insert(
+            "output_format".to_string(),
+            Value::String("json".to_string()),
+        );
+
+        let step = StepConfig {
+            id: "python".to_string(),
+            name: "Python".to_string(),
+            action: ActionType::RunPython,
+            parameters,
+            depends_on: Vec::new(),
+            condition: None,
+            store_as: Some("python_result".to_string()),
+            timeout: None,
+        };
+
+        let mut context = ExecutionContext::new();
+        context.set_variable("answer", Value::Integer(21));
+        context.set_variable("pid", Value::Integer(4242));
+
+        RunPythonStep
+            .execute(&step, &mut context)
+            .expect("run_python should succeed");
+
+        let result = context
+            .get_variable("python_result")
+            .expect("python_result variable");
+        let Value::Object(fields) = result else {
+            panic!("JSON output must be stored as an object");
+        };
+
+        assert_eq!(fields.get("doubled").and_then(Value::as_i64), Some(42));
+        assert_eq!(fields.get("pid").and_then(Value::as_i64), Some(4242));
+    }
+
+    #[test]
+    fn test_find_pid_by_current_process_name() {
+        let pid = std::process::id();
+        let name = std::fs::read_to_string(format!("/proc/{}/comm", pid))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let found = find_pid_by_name(&name).unwrap().unwrap();
+        let found_name = std::fs::read_to_string(format!("/proc/{}/comm", found))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        assert!(found_name.eq_ignore_ascii_case(&name));
+    }
+
+    #[test]
+    fn test_find_pid_rejects_empty_name() {
+        assert!(find_pid_by_name("   ").is_err());
     }
 }

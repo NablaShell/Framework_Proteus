@@ -32,6 +32,9 @@ pub enum FrameworkError {
 
     #[error("Scan error: {0}")]
     ScanError(String),
+
+    #[error("Crypto error: {0}")]
+    CryptoError(String),
 }
 
 impl From<mlua::Error> for FrameworkError {

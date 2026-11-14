@@ -10,8 +10,12 @@ pub mod condition;
 pub mod script;
 pub mod scan;
 pub mod memory;
+pub mod forensics;
+pub mod regions;
 pub mod process;  
 pub mod ue_steps;  
+
+mod common;
 
 use crate::config::StepConfig;
 use crate::context::ExecutionContext;
@@ -49,6 +53,7 @@ impl StepRegistry {
         registry.register("lua", Box::new(script::ScriptStep));
         registry.register("spawn_process", Box::new(process::SpawnProcessStep));
         registry.register("run_python", Box::new(process::RunPythonStep));
+        registry.register("find_process", Box::new(process::FindProcessStep::new()));
         registry.register("kill_process", Box::new(process::KillProcessStep));
         
         // Memory steps (требуют настройки)
@@ -57,7 +62,11 @@ impl StepRegistry {
 		registry.register("read_memory", Box::new(memory::ReadMemoryStep::new()));
 		registry.register("write_memory", Box::new(memory::WriteMemoryStep::new()));
 		registry.register("memory_info", Box::new(memory::MemoryInfoStep::new())); 
+		registry.register("memory_regions", Box::new(regions::MemoryRegionsStep::new()));
 		registry.register("scan_xor", Box::new(scan::ScanXorStep::new()));
+		registry.register("dump_memory", Box::new(forensics::DumpMemoryStep::new()));
+		registry.register("bruteforce_aead", Box::new(forensics::BruteforceAeadStep::new()));
+		registry.register("find_key", Box::new(forensics::BruteforceAeadStep::new()));
 
 		// EU steps
 		registry.register("ue_scan", Box::new(ue_steps::UEScanStep::new()));

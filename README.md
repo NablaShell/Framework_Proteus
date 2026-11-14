@@ -22,7 +22,7 @@ Framework Proteus is a declarative analysis framework designed for low-level mem
 - XOR key detection and analysis
 - Entropy-based key discovery
 - Heap/stack region analysis
-- Process memory access (Linux `/proc/pid/mem`)
+- Process memory access (Linux `/proc/pid/mem`, Windows `ReadProcessMemory` / `VirtualQueryEx`)
 - Memory dump file analysis
 
 ### UE4/5 Support
@@ -135,6 +135,7 @@ pipeline:
 | `memory_info` | Memory region info | `pid`, `max_display` |
 | `spawn_process` | Start process | `command`, `args`, `wait` |
 | `run_python` | Run Python script | `script` or `script_path` |
+| `find_process` | Resolve PID by executable name | `name` |
 | `kill_process` | Stop process | `pid` |
 | `ue_scan` | Scan UE structures | `pid` |
 | `ue_walk_objects` | Walk UObjects | `pid`, `max_objects` |

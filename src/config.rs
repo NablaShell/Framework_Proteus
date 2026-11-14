@@ -65,10 +65,14 @@ pub enum ActionType {
     ReadMemory,
     WriteMemory,
     MemoryInfo,
+    MemoryRegions,
     SpawnProcess,
     RunPython,
     KillProcess,
     ScanXor,
+    DumpMemory,
+    #[serde(alias = "find_key")]
+    BruteforceAead,
     #[serde(rename = "ue_scan")]
     UEScan,
     #[serde(rename = "ue_walk_objects")]
@@ -91,10 +95,13 @@ impl fmt::Display for ActionType {
             ActionType::ReadMemory => "read_memory",
             ActionType::WriteMemory => "write_memory",
             ActionType::MemoryInfo => "memory_info",
+            ActionType::MemoryRegions => "memory_regions",
             ActionType::SpawnProcess => "spawn_process",
             ActionType::RunPython => "run_python",
             ActionType::KillProcess => "kill_process",
             ActionType::ScanXor => "scan_xor",
+            ActionType::DumpMemory => "dump_memory",
+            ActionType::BruteforceAead => "bruteforce_aead",
             ActionType::UEScan => "ue_scan",
             ActionType::UEWalkObjects => "ue_walk_objects",
         };

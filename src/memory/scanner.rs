@@ -90,7 +90,7 @@ impl AobScanner {
 
     /// Сканирует память и возвращает все совпадения
     pub fn scan(&self, memory: &dyn MemoryAccessor) -> Result<Vec<ScanResult>> {
-        let regions = memory.get_memory_regions()?;
+        let regions = memory.regions()?;
 
         let results: Vec<ScanResult> = regions
             .par_iter()

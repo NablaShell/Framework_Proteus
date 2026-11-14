@@ -3,29 +3,47 @@
 // See LICENSE file for details.
 
 pub mod process;
+pub mod aead;
 pub mod dump;
+pub mod bruteforce;
 pub mod scanner;
 
 use crate::error::Result;
 use std::ops::Range;
 
-/// Основной трейт для доступа к памяти
-pub trait MemoryAccessor: Send + Sync {
+/// Единый интерфейс доступа к памяти (живой процесс или файл дампа).
+///
+/// Реализации обязаны быть потокобезопасными, так как AOB-сканер обходит
+/// регионы параллельно через `rayon`.
+pub trait MemoryBackend: Send + Sync {
     /// Читает байты из памяти по указанному адресу
     fn read_bytes(&self, address: u64, size: usize) -> Result<Vec<u8>>;
-    
+
     /// Записывает байты в память по указанному адресу
     fn write_bytes(&self, address: u64, data: &[u8]) -> Result<()>;
-    
-    /// Возвращает диапазоны доступной памяти
-    fn get_memory_regions(&self) -> Result<Vec<MemoryRegion>>;
-    
+
+    /// Возвращает регионы памяти с адресами, размером, правами и именем модуля
+    fn regions(&self) -> Result<Vec<MemoryRegion>>;
+
+    /// Возвращает базовый адрес главного (исполняемого) модуля
+    fn base_address(&self) -> Result<u64>;
+
     /// Проверяет, доступен ли адрес для чтения
     fn is_readable(&self, address: u64) -> bool;
-    
+
     /// Возвращает имя процесса или файла
     fn get_name(&self) -> &str;
+
+    /// Устаревшее имя для [`MemoryBackend::regions`], сохранено для
+    /// совместимости с существующими шагами пайплайна.
+    fn get_memory_regions(&self) -> Result<Vec<MemoryRegion>> {
+        self.regions()
+    }
 }
+
+/// Имя трейта, использовавшееся до введения `MemoryBackend`.
+/// Сохранено как псевдоним, чтобы не ломать публичный API и шаги пайплайна.
+pub use MemoryBackend as MemoryAccessor;
 
 /// Информация о регионе памяти
 #[derive(Debug, Clone)]

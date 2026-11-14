@@ -20,6 +20,7 @@ pub fn register_all(lua: &Lua, context: &Arc<RwLock<ExecutionContext>>) -> Resul
     register_string_api(lua, &framework)?;
     register_json_api(lua, &framework)?;
     register_context_api(lua, &framework, context)?;
+    crate::luajit_engine::io_crypto::register(lua, &framework, context)?;
     
     // Устанавливаем глобальную таблицу framework
     lua.globals().set("framework", framework)?;
