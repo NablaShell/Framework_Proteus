@@ -130,6 +130,22 @@ fn process_matches_name(pid: u32, needle: &str) -> bool {
         }
     }
 
+    // Wine/Proton запускает Windows exe как аргумент wine64, поэтому
+    // проверяем ещё и командную строку процесса.
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        for argument in cmdline.split('\0').filter(|arg| !arg.is_empty()) {
+            // Пути Windows могут использовать обратные слэши (Z:\...\Game.exe).
+            let file_name = argument
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(argument);
+            if file_name.eq_ignore_ascii_case(needle) {
+                return true;
+            }
+        }
+    }
+
     false
 }
 
@@ -509,51 +525,143 @@ impl FindProcessStep {
 
 impl StepExecutor for FindProcessStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        let process_name = step
+        let names = collect_process_names(step, context)?;
+
+        let wait_seconds = step
             .parameters
-            .get("name")
-            .or_else(|| step.parameters.get("process_name"))
-            .and_then(|value| value.as_str())
-            .map(|name| context.interpolate_string(name))
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "FindProcess step requires 'name' parameter".to_string(),
-                )
-            })?;
+            .get("wait_seconds")
+            .or_else(|| step.parameters.get("wait"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        let interval_ms = step
+            .parameters
+            .get("interval_ms")
+            .or_else(|| step.parameters.get("poll_interval_ms"))
+            .and_then(Value::as_i64)
+            .unwrap_or(500)
+            .max(10) as u64;
 
-        let pid = find_pid_by_name(&process_name)?.ok_or_else(|| {
-            FrameworkError::ProcessError(format!(
-                "Process '{}' is not running",
-                process_name
-            ))
-        })?;
+        let started = std::time::Instant::now();
+        let mut announced = false;
 
-        println!(
-            "[PROCESS] Found '{}' with PID {}",
-            process_name, pid
-        );
+        loop {
+            for process_name in &names {
+                if let Some(pid) = find_pid_by_name(process_name)? {
+                    println!(
+                        "[PROCESS] Found '{}' with PID {}",
+                        process_name, pid
+                    );
 
-        if let Some(store_as) = &step.store_as {
-            context.set_variable(store_as, Value::Integer(pid as i64));
+                    if let Some(store_as) = &step.store_as {
+                        context.set_variable(store_as, Value::Integer(pid as i64));
+                    }
+
+                    // Даём возможность связывать шаг с последующими
+                    // memory/scan шагами.
+                    context.set_variable("target_pid", Value::Integer(pid as i64));
+                    context.set_variable("last_pid", Value::Integer(pid as i64));
+                    context.set_variable(
+                        "target_process_name",
+                        Value::String(process_name.clone()),
+                    );
+
+                    return Ok(());
+                }
+            }
+
+            if wait_seconds == 0
+                || started.elapsed() >= std::time::Duration::from_secs(wait_seconds)
+            {
+                break;
+            }
+
+            if !announced {
+                println!(
+                    "[PROCESS] Waiting up to {}s for: {}",
+                    wait_seconds,
+                    names.join(", ")
+                );
+                announced = true;
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
         }
 
-        // Даём возможность связывать шаг с последующими memory/scan шагами.
-        context.set_variable("target_pid", Value::Integer(pid as i64));
-        context.set_variable("last_pid", Value::Integer(pid as i64));
-
-        Ok(())
+        Err(FrameworkError::ProcessError(format!(
+            "Process '{}' is not running",
+            names.join("' / '")
+        )))
     }
 
     fn validate(&self, step: &StepConfig) -> Result<()> {
         if !step.parameters.contains_key("name")
             && !step.parameters.contains_key("process_name")
+            && !step.parameters.contains_key("names")
         {
             return Err(FrameworkError::StepError(
-                "FindProcess step requires 'name' parameter".to_string(),
+                "FindProcess step requires 'name', 'process_name' or 'names' parameter"
+                    .to_string(),
             ));
         }
         Ok(())
     }
+}
+
+/// Собирает список имён процессов из `names` (массив или строка) либо из
+/// `name`/`process_name`. Порядок сохраняется: первое найденное имя
+/// используется для PID.
+fn collect_process_names(
+    step: &StepConfig,
+    context: &ExecutionContext,
+) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+
+    if let Some(value) = step.parameters.get("names") {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(name) = item.as_str() {
+                        let name = context.interpolate_string(name).trim().to_string();
+                        if !name.is_empty() {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+            Value::String(name) => {
+                let name = context.interpolate_string(name).trim().to_string();
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if names.is_empty() {
+        if let Some(value) = step
+            .parameters
+            .get("name")
+            .or_else(|| step.parameters.get("process_name"))
+        {
+            if let Some(name) = value.as_str() {
+                let name = context.interpolate_string(name).trim().to_string();
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+
+    if names.is_empty() {
+        return Err(FrameworkError::StepError(
+            "FindProcess step requires a non-empty 'name' or 'names' parameter"
+                .to_string(),
+        ));
+    }
+
+    Ok(names)
 }
 
 
@@ -700,5 +808,58 @@ mod tests {
     #[test]
     fn test_find_pid_rejects_empty_name() {
         assert!(find_pid_by_name("   ").is_err());
+    }
+
+    fn find_step(parameters: HashMap<String, Value>) -> StepConfig {
+        StepConfig {
+            id: "find".to_string(),
+            name: "Find".to_string(),
+            action: ActionType::FindProcess,
+            parameters,
+            depends_on: Vec::new(),
+            condition: None,
+            store_as: Some("pid".to_string()),
+            timeout: None,
+        }
+    }
+
+    #[test]
+    fn test_collect_process_names_from_array_with_interpolation() {
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            "names".to_string(),
+            Value::Array(vec![
+                Value::String("first.exe".to_string()),
+                Value::String("${second}".to_string()),
+            ]),
+        );
+        let step = find_step(parameters);
+
+        let mut context = ExecutionContext::new();
+        context.set_variable("second", Value::String("second.exe".to_string()));
+
+        let names = collect_process_names(&step, &context).expect("names");
+        assert_eq!(names, vec!["first.exe", "second.exe"]);
+    }
+
+    #[test]
+    fn test_collect_process_names_from_single_name() {
+        let mut parameters = HashMap::new();
+        parameters.insert("name".to_string(), Value::String("game.exe".to_string()));
+        let step = find_step(parameters);
+        let context = ExecutionContext::new();
+
+        let names = collect_process_names(&step, &context).expect("names");
+        assert_eq!(names, vec!["game.exe"]);
+    }
+
+    #[test]
+    fn test_collect_process_names_rejects_empty_list() {
+        let mut parameters = HashMap::new();
+        parameters.insert("names".to_string(), Value::Array(Vec::new()));
+        let step = find_step(parameters);
+        let context = ExecutionContext::new();
+
+        assert!(collect_process_names(&step, &context).is_err());
     }
 }

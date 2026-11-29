@@ -67,12 +67,21 @@ pub enum ActionType {
     MemoryInfo,
     MemoryRegions,
     SpawnProcess,
+    FindProcess,
     RunPython,
     KillProcess,
     ScanXor,
     DumpMemory,
     #[serde(alias = "find_key")]
     BruteforceAead,
+    #[serde(rename = "bruteforce_key", alias = "find_aes_key", alias = "find_key_aes")]
+    BruteforceKey,
+    #[serde(
+        rename = "scan_process_key",
+        alias = "scan_key_ram",
+        alias = "find_key_ram"
+    )]
+    ScanProcessKey,
     #[serde(rename = "ue_scan")]
     UEScan,
     #[serde(rename = "ue_walk_objects")]
@@ -97,11 +106,14 @@ impl fmt::Display for ActionType {
             ActionType::MemoryInfo => "memory_info",
             ActionType::MemoryRegions => "memory_regions",
             ActionType::SpawnProcess => "spawn_process",
+            ActionType::FindProcess => "find_process",
             ActionType::RunPython => "run_python",
             ActionType::KillProcess => "kill_process",
             ActionType::ScanXor => "scan_xor",
             ActionType::DumpMemory => "dump_memory",
             ActionType::BruteforceAead => "bruteforce_aead",
+            ActionType::BruteforceKey => "bruteforce_key",
+            ActionType::ScanProcessKey => "scan_process_key",
             ActionType::UEScan => "ue_scan",
             ActionType::UEWalkObjects => "ue_walk_objects",
         };

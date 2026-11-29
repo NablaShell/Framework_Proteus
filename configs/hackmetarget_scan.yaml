@@ -1,0 +1,59 @@
+# Проверка live-сканера AES-ключей на стенде tools/hackmetarget.c.
+#
+# Стенд собирает ключ в рантайме (SHA-256) и держит расписания AES-256 на
+# стеках потоков, поэтому здесь проверяется именно RAM-сканер, а не парсер.
+#
+# Запуск:
+#   # терминал 1
+#   cc -O2 -g -Wno-deprecated-declarations -pthread \
+#      -o target/hackmetarget/hackmetarget tools/hackmetarget.c -lcrypto
+#   ./target/hackmetarget/hackmetarget --mode stream
+#
+#   # терминал 2
+#   sudo sysctl -w kernel.yama.ptrace_scope=0
+#   sudo ./target/release/framework-proteus configs/hackmetarget_scan.yaml
+#
+# Либо одной командой (сборка + оба режима + сверка ключа и адреса):
+#   ./scripts/test_hackmetarget.sh
+
+version: "1.0"
+target:
+  name: "hackmetarget"
+  mode: "live"
+
+pipeline:
+  - id: "find_target"
+    name: "Find hackmetarget stand"
+    action: "find_process"
+    parameters:
+      names:
+        - "hackmetarget"
+      # Стенд можно запустить уже после сканера.
+      wait_seconds: 20
+      interval_ms: 200
+    store_as: "target_pid"
+
+  - id: "scan_schedule"
+    name: "Scan thread stacks for AES key schedule"
+    action: "scan_process_key"
+    depends_on: ["find_target"]
+    parameters:
+      pid: "${target_pid}"
+      cipher: "aes-256-ecb"
+      verify: "schedule"
+      region_filter: "thread_stacks"
+      stride: 4
+      min_unique_bytes: 16
+      chunk_size: 4194304
+      watch_seconds: 60
+      interval_ms: 100
+    store_as: "found"
+    # timeout в этом фреймворке задаётся в миллисекундах.
+    timeout: 70000
+
+  - id: "show_key"
+    name: "Show found key"
+    action: "print"
+    depends_on: ["scan_schedule"]
+    parameters:
+      message: "HACKMETARGET key=${found_key} addr=${found_key_address} region=${found_key_region}"

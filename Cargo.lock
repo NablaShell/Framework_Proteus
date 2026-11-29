@@ -418,6 +418,7 @@ dependencies = [
 name = "framework-proteus"
 version = "1.0.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "assert_cmd",
  "base64",

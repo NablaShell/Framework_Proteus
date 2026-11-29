@@ -12,6 +12,7 @@
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::memory::aead;
+use crate::memory::blockcipher::{self, BlockCipherMode};
 use crate::memory::bruteforce::AeadAlgorithm;
 use base64::engine::general_purpose::{
     STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
@@ -102,7 +103,55 @@ fn register_crypto_api(lua: &Lua, framework: &Table) -> Result<()> {
     })?;
     framework.set("aead_decrypt", decrypt)?;
 
+    // framework.block_encrypt(params) -> ciphertext, nil | nil, err
+    let block_encrypt = lua.create_function(|lua, params: Table| {
+        match block_encrypt_params(&params) {
+            Ok(ciphertext) => Ok((Some(lua.create_string(&ciphertext)?), None)),
+            Err(error) => Ok((None, Some(error))),
+        }
+    })?;
+    framework.set("block_encrypt", block_encrypt)?;
+
+    // framework.block_decrypt(params) -> plaintext, nil | nil, err
+    let block_decrypt = lua.create_function(|lua, params: Table| {
+        match block_decrypt_params(&params) {
+            Ok(plaintext) => Ok((Some(lua.create_string(&plaintext)?), None)),
+            Err(error) => Ok((None, Some(error))),
+        }
+    })?;
+    framework.set("block_decrypt", block_decrypt)?;
+
     Ok(())
+}
+
+fn block_encrypt_params(params: &Table) -> ParamResult<Vec<u8>> {
+    let mode = parse_block_mode(params)?;
+    let key = required_bytes(params, &["key"], "key")?;
+    let iv = optional_bytes(params, &["iv", "nonce"])?;
+    let plaintext = required_bytes(params, &["plaintext", "input", "data"], "plaintext")?;
+
+    blockcipher::encrypt(mode, &key, &iv, &plaintext).map_err(|error| error.to_string())
+}
+
+fn block_decrypt_params(params: &Table) -> ParamResult<Vec<u8>> {
+    let mode = parse_block_mode(params)?;
+    let key = required_bytes(params, &["key"], "key")?;
+    let iv = optional_bytes(params, &["iv", "nonce"])?;
+    let ciphertext = required_bytes(
+        params,
+        &["ciphertext", "input", "data"],
+        "ciphertext",
+    )?;
+
+    blockcipher::decrypt(mode, &key, &iv, &ciphertext).map_err(|error| error.to_string())
+}
+
+fn parse_block_mode(params: &Table) -> ParamResult<BlockCipherMode> {
+    let name = field_string(params, "algorithm")
+        .or_else(|| field_string(params, "cipher"))
+        .unwrap_or_else(|| "aes-256-ecb".to_string());
+
+    BlockCipherMode::parse(&name).map_err(|error| error.to_string())
 }
 
 fn encrypt_params(params: &Table) -> ParamResult<Vec<u8>> {
@@ -348,6 +397,78 @@ local bad, bad_err = framework.aead_decrypt({
 })
 assert(bad == nil, "tampered ciphertext must not decrypt")
 assert(type(bad_err) == "string", "error message is required")
+
+return true
+"#;
+
+        let result = engine().execute_script(script).expect("lua script");
+        assert!(matches!(result, Value::Boolean(true)));
+    }
+
+    #[test]
+    fn lua_block_cipher_roundtrip() {
+        let script = r#"
+local key = string.rep("K", 32)
+local iv = string.rep("I", 16)
+local plaintext = string.rep("0123456789abcdef", 4)
+
+local ecb, ecb_err = framework.block_encrypt({
+    algorithm = "aes-256-ecb",
+    key = key,
+    plaintext = plaintext,
+})
+assert(ecb, ecb_err)
+assert(ecb ~= plaintext, "ECB must change the input")
+
+local ecb_plain, ecb_dec_err = framework.block_decrypt({
+    algorithm = "aes-256-ecb",
+    key = key,
+    ciphertext = ecb,
+})
+assert(ecb_plain, ecb_dec_err)
+assert(ecb_plain == plaintext, "ECB roundtrip mismatch")
+
+local cbc, cbc_err = framework.block_encrypt({
+    algorithm = "aes-256-cbc",
+    key = key,
+    iv = iv,
+    plaintext = plaintext,
+})
+assert(cbc, cbc_err)
+
+local cbc_plain, cbc_dec_err = framework.block_decrypt({
+    algorithm = "aes-256-cbc",
+    key = key,
+    iv = iv,
+    ciphertext = cbc,
+})
+assert(cbc_plain, cbc_dec_err)
+assert(cbc_plain == plaintext, "CBC roundtrip mismatch")
+
+local ctr, ctr_err = framework.block_encrypt({
+    algorithm = "aes-256-ctr",
+    key = key,
+    iv = iv,
+    plaintext = plaintext .. "tail",
+})
+assert(ctr, ctr_err)
+
+local ctr_plain, ctr_dec_err = framework.block_decrypt({
+    algorithm = "aes-256-ctr",
+    key = key,
+    iv = iv,
+    ciphertext = ctr,
+})
+assert(ctr_plain, ctr_dec_err)
+assert(ctr_plain == plaintext .. "tail", "CTR roundtrip mismatch")
+
+local missing_iv, missing_err = framework.block_encrypt({
+    algorithm = "aes-256-cbc",
+    key = key,
+    plaintext = plaintext,
+})
+assert(missing_iv == nil, "CBC without IV must fail")
+assert(type(missing_err) == "string", "error message is required")
 
 return true
 "#;

@@ -67,6 +67,11 @@ impl StepRegistry {
 		registry.register("dump_memory", Box::new(forensics::DumpMemoryStep::new()));
 		registry.register("bruteforce_aead", Box::new(forensics::BruteforceAeadStep::new()));
 		registry.register("find_key", Box::new(forensics::BruteforceAeadStep::new()));
+		registry.register("bruteforce_key", Box::new(forensics::BruteforceKeyStep::new()));
+		registry.register("find_aes_key", Box::new(forensics::BruteforceKeyStep::new()));
+		registry.register("scan_process_key", Box::new(forensics::ScanProcessKeyStep::new()));
+		registry.register("scan_key_ram", Box::new(forensics::ScanProcessKeyStep::new()));
+		registry.register("find_key_ram", Box::new(forensics::ScanProcessKeyStep::new()));
 
 		// EU steps
 		registry.register("ue_scan", Box::new(ue_steps::UEScanStep::new()));

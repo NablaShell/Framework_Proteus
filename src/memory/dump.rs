@@ -22,10 +22,20 @@ pub enum RegionFilter {
     Readable,
     Writable,
     Executable,
+    /// Файловые отображения модулей (EXE/DLL), без системных библиотек.
+    Image,
     /// `[heap]` на Linux и анонимная rw-память на остальных платформах.
     Heap,
     /// `[stack]` / `[stack:<tid>]` на Linux.
     Stack,
+    /// Стеки всех потоков, включая Wine/Proton.
+    ///
+    /// Под Wine стеки Windows-потоков — это анонимные rw-отображения без
+    /// имени, поэтому [`Self::Stack`] их не видит. Фильтр дополнительно
+    /// берёт анонимные rw-регионы размером от 64 КиБ до 32 МиБ — так
+    /// выглядят стеки потоков Wine, и туда попадают round keys в момент
+    /// расшифровки.
+    ThreadStacks,
     /// Все анонимные читаемые регионы (без файловых отображений).
     Anonymous,
     /// Все читаемые регионы.
@@ -40,12 +50,16 @@ impl RegionFilter {
             "readable" | "read" | "r" => Ok(Self::Readable),
             "writable" | "write" | "w" => Ok(Self::Writable),
             "executable" | "exec" | "x" | "rx" => Ok(Self::Executable),
+            "image" | "module" | "modules" | "exe" => Ok(Self::Image),
             "heap" => Ok(Self::Heap),
             "stack" => Ok(Self::Stack),
+            "thread_stacks" | "thread-stacks" | "stacks" | "wine_stacks" | "stack+anon" => {
+                Ok(Self::ThreadStacks)
+            }
             "anonymous" | "anon" => Ok(Self::Anonymous),
             "all" => Ok(Self::All),
             other => Err(FrameworkError::StepError(format!(
-                "Unsupported region_filter '{}'. Use rw, readable, writable, executable, heap, stack, anonymous or all",
+                "Unsupported region_filter '{}'. Use rw, readable, writable, executable, image, heap, stack, thread_stacks, anonymous or all",
                 other
             ))),
         }
@@ -66,12 +80,22 @@ impl RegionFilter {
             Self::Readable => true,
             Self::Writable => region.permissions.write,
             Self::Executable => region.permissions.execute,
+            Self::Image => {
+                is_file_backed_region(name) && !is_library_region(name)
+            }
             Self::Anonymous => !is_file_backed_region(name),
             Self::Heap => {
                 is_heap_region(name)
                     || (!is_file_backed_region(name) && region.permissions.write)
             }
             Self::Stack => name.is_some_and(|n| n.starts_with("[stack")),
+            Self::ThreadStacks => {
+                name.is_some_and(|n| n.starts_with("[stack"))
+                    || (name.is_none()
+                        && region.permissions.write
+                        && !region.permissions.execute
+                        && (64 * 1024..=32 * 1024 * 1024).contains(&region.size))
+            }
             Self::Rw => {
                 region.permissions.write
                     && !is_library_region(name)

@@ -1,0 +1,117 @@
+# Поиск AES-ключа Stray в RAM живого процесса (Proton/Wine).
+#
+# Запуск (лучше от root, иначе /proc/<pid>/mem может быть недоступен):
+#   sudo ./target/release/framework-proteus configs/stray_key_scan.yaml
+#
+# Либо разрешить ptrace для своего пользователя:
+#   sudo sysctl -w kernel.yama.ptrace_scope=0
+#
+# ВАЖНО: Stray.exe по указанному пути — это UE4-лаунчер (529 КиБ), он
+# запускает настоящий процесс игры:
+#   .../Stray/Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe
+# Ключ и расшифровка pak живут именно в Stray-Win64-Shipping.exe, поэтому
+# сканируем его. Лаунчер к моменту загрузки уровня уже завершается.
+#
+# Ключ UE4 разворачивается в uint32 RoundKey[60] на стеке в момент вызова
+# FAES::DecryptData, поэтому verify=schedule не требует известного plaintext.
+#
+# Под Wine/Proton стеки Windows-потоков — это анонимные rw-отображения без
+# имени, а не [stack], поэтому используем region_filter: thread_stacks
+# (он берёт и [stack], и похожие на стеки анонимные регионы 64 КиБ..32 МиБ).
+#
+# ПРОВЕРКА, НУЖЕН ЛИ КЛЮЧ ВООБЩЕ:
+# в установленной копии Stray (репак) pak не зашифрован — в нём найдено
+# ~39 000 открытых заголовков UE4-пакетов (c1 83 2a 9e) и первый файл
+# лежит открытым zlib-потоком (78 9c). В FPakInfo EncryptionKeyGuid = 0 и
+# bEncryptedIndex = 0. Поэтому сканер не находит расписание AES: игра не
+# расшифровывает pak и ключа в RAM нет. Конфиг остаётся рабочим для копий
+# с зашифрованным pak.
+
+version: "1.0"
+target:
+  name: "Stray"
+  mode: "live"
+
+variables:
+  # Только для справки — эти пути не используются напрямую.
+  stray_launcher: '/home/kali/PortProton/data/prefixes/DEFAULT/drive_c/Program Files (x86)/Stray/Stray.exe'
+  stray_shipping: '/home/kali/PortProton/data/prefixes/DEFAULT/drive_c/Program Files (x86)/Stray/Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe'
+
+pipeline:
+  - id: "find_stray"
+    name: "Find Stray game process"
+    action: "find_process"
+    parameters:
+      # Порядок важен: первым ищется настоящий процесс игры.
+      names:
+        - "Stray-Win64-Shipping.exe"
+      # Ждём до 5 минут: можно запустить сканер до старта игры.
+      wait_seconds: 300
+      interval_ms: 500
+    store_as: "stray_pid"
+
+  # Ключ живёт на стеке только во время расшифровки: сканируем стеки в цикле.
+  # Начните скан до загрузки уровня/нажатия Continue, либо сразу после запуска.
+  - id: "scan_stack"
+    name: "Scan thread stacks for AES key schedule"
+    action: "scan_process_key"
+    depends_on: ["find_stray"]
+    parameters:
+      pid: "${stray_pid}"
+      cipher: "aes-256-ecb"
+      verify: "schedule"
+      region_filter: "thread_stacks"
+      stride: 4
+      min_unique_bytes: 16
+      chunk_size: 4194304
+      watch_seconds: 180
+      interval_ms: 100
+    store_as: "stray_key"
+    # Внимание: framework измеряет timeout в миллисекундах и проверяет его
+    # после выполнения шага, поэтому здесь 240000 (4 минуты), а не 240.
+    timeout: 240000
+
+  # Альтернатива: heap/rw-регионы (ключ может жить в FPakFile/FAESKey).
+  # Скан кучи заметно тяжелее, поэтому вынесен в отдельный шаг.
+  # - id: "scan_heap"
+  #   name: "Scan heap for AES key schedule"
+  #   action: "scan_process_key"
+  #   depends_on: ["find_stray"]
+  #   parameters:
+  #     pid: "${stray_pid}"
+  #     cipher: "aes-256-ecb"
+  #     verify: "schedule"
+  #     region_filter: "rw"
+  #     stride: 4
+  #     min_unique_bytes: 16
+  #     max_region_size: 268435456
+  #     watch_seconds: 60
+  #     interval_ms: 1000
+  #   store_as: "stray_key"
+
+  # Альтернатива 2: статический ключ в образе exe + известный plaintext.
+  # ciphertext — путь к зашифрованному блоку, expected_plaintext_hex —
+  # ожидаемые байты после расшифровки (например, UE4 package magic
+  # .uasset = c1832a9e). Это не парсер pak: нужен только один блок.
+  # - id: "scan_image"
+  #   name: "Scan Stray exe image for static AES key"
+  #   action: "scan_process_key"
+  #   depends_on: ["find_stray"]
+  #   parameters:
+  #     pid: "${stray_pid}"
+  #     cipher: "aes-256-ecb"
+  #     verify: "plaintext"
+  #     region_filter: "image"
+  #     module: "Stray-Win64-Shipping.exe"
+  #     ciphertext: "/path/to/encrypted_block.bin"
+  #     expected_plaintext_hex: "c1832a9e"
+  #     stride: 1
+  #     min_unique_bytes: 16
+  #   store_as: "stray_key"
+
+  - id: "show_key"
+    name: "Show found key"
+    action: "print"
+    depends_on: ["scan_stack"]
+    parameters:
+      message: "AES key: ${found_key} at ${found_key_address} (${found_key_region})"

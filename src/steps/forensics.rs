@@ -4,16 +4,22 @@
 
 //! DAG-шаги для memory-форензики и криптоанализа дампов:
 //! * `dump_memory` — выгрузка выбранных регионов процесса в один файл;
-//! * `bruteforce_aead` — поиск AEAD-ключа в дампе по проверочному блоку.
+//! * `bruteforce_aead` — поиск AEAD-ключа в дампе по проверочному блоку;
+//! * `bruteforce_key` — поиск ключа AES-ECB/CBC/CTR по известному plaintext.
 
 use crate::config::{StepConfig, Value};
 use crate::context::ExecutionContext;
 use crate::error::{FrameworkError, Result};
-use crate::memory::bruteforce::{bruteforce_key_in_slice, AeadAlgorithm, BruteforceJob, KeyMatch};
+use crate::memory::blockcipher::{BlockCipherMode, AES_BLOCK_LEN};
+use crate::memory::bruteforce::{
+    search_key_in_slice, AeadAlgorithm, BruteforceJob, KeyAlgorithm, KeyMatch, KeySearchJob,
+    KeyVerification,
+};
 use crate::memory::dump::{dump_process_memory, DumpOptions, DumpReport, RegionFilter};
 use crate::memory::process::ProcessMemory;
 use crate::memory::MemoryBackend;
 use crate::steps::common::resolve_pid;
+use crate::steps::process::find_pid_by_name;
 use base64::engine::general_purpose::{
     STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
     URL_SAFE as BASE64_URL_SAFE, URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
@@ -23,6 +29,7 @@ use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Шаг `dump_memory`: сохраняет читаемые регионы процесса в бинарный дамп.
 pub struct DumpMemoryStep;
@@ -179,41 +186,8 @@ impl crate::steps::StepExecutor for BruteforceAeadStep {
             min_unique_bytes
         );
 
-        let file_size = std::fs::metadata(&dump_file)
-            .map_err(|e| {
-                FrameworkError::StepError(format!(
-                    "Failed to stat dump file '{}': {}",
-                    dump_file.display(),
-                    e
-                ))
-            })?
-            .len();
-
-        let found = if file_size == 0 {
-            None
-        } else {
-            let file = File::open(&dump_file).map_err(|e| {
-                FrameworkError::StepError(format!(
-                    "Failed to open dump file '{}': {}",
-                    dump_file.display(),
-                    e
-                ))
-            })?;
-
-            // SAFETY: файл открыт только на чтение и не изменяется нами во
-            // время перебора. Срез mmap живёт дольше всех rayon-потоков.
-            let mmap = unsafe {
-                Mmap::map(&file).map_err(|e| {
-                    FrameworkError::StepError(format!(
-                        "Failed to mmap dump file '{}': {}",
-                        dump_file.display(),
-                        e
-                    ))
-                })?
-            };
-
-            bruteforce_key_in_slice(&mmap, &job)?
-        };
+        let search_job = KeySearchJob::from(&job);
+        let found = search_in_file(&dump_file, &search_job)?;
 
         match found {
             Some(found) => {
@@ -235,7 +209,13 @@ impl crate::steps::StepExecutor for BruteforceAeadStep {
                     );
                 }
 
-                store_found_key(step, context, &dump_file, algorithm, &found);
+                store_found_key(
+                    step,
+                    context,
+                    &dump_file.to_string_lossy(),
+                    algorithm.name(),
+                    &found,
+                );
             }
             None => {
                 println!(
@@ -243,7 +223,12 @@ impl crate::steps::StepExecutor for BruteforceAeadStep {
                     algorithm.name(),
                     dump_file.display()
                 );
-                store_not_found(step, context, &dump_file, algorithm);
+                store_not_found(
+                    step,
+                    context,
+                    &dump_file.to_string_lossy(),
+                    algorithm.name(),
+                );
             }
         }
 
@@ -259,6 +244,717 @@ impl crate::steps::StepExecutor for BruteforceAeadStep {
         }
         Ok(())
     }
+}
+
+/// Шаг `bruteforce_key`: перебирает окна дампа как ключ блочного шифра
+/// (AES-ECB/CBC/CTR) и проверяет его по известному plaintext.
+///
+/// Для AEAD-алгоритмов шаг работает так же, как `bruteforce_aead`: ключ
+/// проверяется по тегу аутентификации.
+pub struct BruteforceKeyStep;
+
+impl Default for BruteforceKeyStep {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl BruteforceKeyStep {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl crate::steps::StepExecutor for BruteforceKeyStep {
+    fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
+        let dump_file = resolve_dump_file(step, context)?;
+        let job = build_key_search_job(step, context, "bruteforce_key")?;
+        let algorithm_name = job.algorithm.name();
+
+        println!(
+            "[CRYPTO] Searching {} key ({:?}) in {} (stride={}, min_unique_bytes={})",
+            algorithm_name,
+            job.verification,
+            dump_file.display(),
+            job.stride,
+            job.min_unique_bytes
+        );
+
+        let found = search_in_file(&dump_file, &job)?;
+
+        match found {
+            Some(found) => {
+                let key_hex = found.key_hex();
+                println!(
+                    "[CRYPTO] Found key {} at offset {} (0x{:x}) in {}",
+                    key_hex,
+                    found.offset,
+                    found.offset,
+                    dump_file.display()
+                );
+
+                if let Some(virtual_address) =
+                    virtual_address_for_offset(&dump_file, found.offset as u64)
+                {
+                    println!(
+                        "[CRYPTO] Key file offset 0x{:x} maps to virtual address 0x{:x}",
+                        found.offset, virtual_address
+                    );
+                }
+
+                store_found_key(
+                    step,
+                    context,
+                    &dump_file.to_string_lossy(),
+                    algorithm_name,
+                    &found,
+                );
+            }
+            None => {
+                println!(
+                    "[CRYPTO] No valid {} key found in {}",
+                    algorithm_name,
+                    dump_file.display()
+                );
+                store_not_found(
+                    step,
+                    context,
+                    &dump_file.to_string_lossy(),
+                    algorithm_name,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate(&self, step: &StepConfig) -> Result<()> {
+        validate_key_search_step(step, "bruteforce_key")
+    }
+}
+
+/// Собирает параметры перебора из шага. Общий код для `bruteforce_key`
+/// (файл дампа) и `scan_process_key` (живая память процесса).
+fn build_key_search_job(
+    step: &StepConfig,
+    context: &ExecutionContext,
+    step_name: &str,
+) -> Result<KeySearchJob> {
+    let cipher_name = param_string(step, "cipher")
+        .or_else(|| param_string(step, "algorithm"))
+        .map(|value| context.interpolate_string(&value))
+        .unwrap_or_else(|| "aes-256-ecb".to_string());
+    let algorithm = KeyAlgorithm::parse(&cipher_name)?;
+
+    let key_size = param_i64(step, "key_size")
+        .map(|value| value.max(0) as usize)
+        .unwrap_or_else(|| algorithm.key_size());
+
+    let verification = parse_verification(step, &algorithm)?;
+
+    // Расписание AES в UE4 хранится как uint32[60] и выровнено по 4 байта,
+    // поэтому для schedule-режима шаг по умолчанию 4, а не 8.
+    let default_stride = if verification == KeyVerification::KeySchedule {
+        4
+    } else {
+        8
+    };
+    let stride = param_i64(step, "stride")
+        .or_else(|| param_i64(step, "window_step"))
+        .unwrap_or(default_stride);
+    if stride <= 0 {
+        return Err(FrameworkError::StepError(format!(
+            "{} 'stride' must be greater than zero",
+            step_name
+        )));
+    }
+    let stride = stride as usize;
+
+    let min_unique_bytes = param_i64(step, "min_unique_bytes")
+        .or_else(|| param_i64(step, "unique_bytes"))
+        .unwrap_or(20)
+        .max(0) as usize;
+    let min_unique_bytes = min_unique_bytes.min(key_size);
+
+    let expected_plaintext = load_expected_plaintext(step)?;
+
+    let (nonce, iv, aad, ciphertext) = match verification {
+        KeyVerification::KeySchedule => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        KeyVerification::Aead => {
+            let KeyAlgorithm::Aead(aead) = algorithm else {
+                return Err(FrameworkError::StepError(
+                    "AEAD verification requires an AEAD cipher".to_string(),
+                ));
+            };
+            let verify = load_verify_input(step, context, aead)?;
+            (
+                verify.nonce,
+                Vec::new(),
+                load_aad(step, context)?,
+                verify.ciphertext,
+            )
+        }
+        KeyVerification::KnownPlaintext => {
+            let KeyAlgorithm::Block(mode) = algorithm else {
+                return Err(FrameworkError::StepError(
+                    "Known-plaintext verification requires a block cipher (aes-*-ecb|cbc|ctr)"
+                        .to_string(),
+                ));
+            };
+            let input = load_block_input(step, context, mode)?;
+            (Vec::new(), input.iv, Vec::new(), input.ciphertext)
+        }
+    };
+
+    let job = KeySearchJob {
+        algorithm,
+        verification,
+        key_size,
+        stride,
+        min_unique_bytes,
+        nonce,
+        iv,
+        ciphertext,
+        aad,
+        expected_plaintext,
+    };
+    job.validate()?;
+    Ok(job)
+}
+
+fn parse_verification(step: &StepConfig, algorithm: &KeyAlgorithm) -> Result<KeyVerification> {
+    let explicit = param_string(step, "verify")
+        .or_else(|| param_string(step, "verification"))
+        .map(|value| value.trim().to_ascii_lowercase().replace('-', "_"));
+
+    match explicit.as_deref() {
+        Some("aead" | "tag") => Ok(KeyVerification::Aead),
+        Some("plaintext" | "known_plaintext" | "known") => Ok(KeyVerification::KnownPlaintext),
+        Some("schedule" | "key_schedule" | "keyschedule" | "round_keys") => {
+            Ok(KeyVerification::KeySchedule)
+        }
+        Some(other) => Err(FrameworkError::StepError(format!(
+            "Unsupported verify mode '{}'. Use aead, plaintext or schedule",
+            other
+        ))),
+        None => {
+            let has_plaintext = verify_value(step, "expected_plaintext").is_some()
+                || verify_value(step, "expected_plaintext_hex").is_some();
+            let has_ciphertext = verify_value(step, "ciphertext").is_some();
+
+            let verification = match algorithm {
+                KeyAlgorithm::Aead(_) => KeyVerification::Aead,
+                KeyAlgorithm::Block(_) => {
+                    if has_ciphertext || has_plaintext {
+                        KeyVerification::KnownPlaintext
+                    } else {
+                        KeyVerification::KeySchedule
+                    }
+                }
+            };
+            Ok(verification)
+        }
+    }
+}
+
+fn validate_key_search_step(step: &StepConfig, step_name: &str) -> Result<()> {
+    let cipher_name = param_string(step, "cipher")
+        .or_else(|| param_string(step, "algorithm"))
+        .unwrap_or_else(|| "aes-256-ecb".to_string());
+    let algorithm = KeyAlgorithm::parse(&cipher_name)?;
+    let verification = parse_verification(step, &algorithm)?;
+
+    match verification {
+        KeyVerification::KeySchedule => {
+            if !matches!(algorithm, KeyAlgorithm::Block(_))
+                && !matches!(
+                    algorithm,
+                    KeyAlgorithm::Aead(AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm)
+                )
+            {
+                return Err(FrameworkError::StepError(
+                    "Key-schedule search supports only AES ciphers".to_string(),
+                ));
+            }
+        }
+        KeyVerification::Aead => {
+            if !matches!(algorithm, KeyAlgorithm::Aead(_)) {
+                return Err(FrameworkError::StepError(
+                    "AEAD verification requires an AEAD cipher".to_string(),
+                ));
+            }
+            if verify_value(step, "ciphertext").is_none() {
+                return Err(FrameworkError::StepError(format!(
+                    "{} step requires 'ciphertext' (top-level or in 'verify')",
+                    step_name
+                )));
+            }
+        }
+        KeyVerification::KnownPlaintext => {
+            let KeyAlgorithm::Block(mode) = algorithm else {
+                return Err(FrameworkError::StepError(
+                    "Known-plaintext verification requires a block cipher".to_string(),
+                ));
+            };
+            if verify_value(step, "ciphertext").is_none() {
+                return Err(FrameworkError::StepError(format!(
+                    "{} step requires 'ciphertext' (top-level or in 'verify')",
+                    step_name
+                )));
+            }
+            if verify_value(step, "expected_plaintext").is_none()
+                && verify_value(step, "expected_plaintext_hex").is_none()
+            {
+                return Err(FrameworkError::StepError(format!(
+                    "{} for {} requires 'expected_plaintext' or 'expected_plaintext_hex'",
+                    step_name,
+                    mode.name()
+                )));
+            }
+            if mode.needs_iv()
+                && verify_value(step, "iv").is_none()
+                && verify_value(step, "iv_hex").is_none()
+                && verify_value(step, "iv_offset").is_none()
+            {
+                return Err(FrameworkError::StepError(format!(
+                    "{} for {} requires 'iv' (or 'iv_hex'/'iv_offset')",
+                    step_name,
+                    mode.name()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Шаг `scan_process_key`: RAM-сканер ключа в живом процессе.
+///
+/// В отличие от `bruteforce_key` не требует файла дампа: читает регионы
+/// процесса через `/proc/<pid>/mem` (Linux) или `ReadProcessMemory`
+/// (Windows) и ищет ключ по AEAD-тегу, известному plaintext или
+/// развёрнутому ключевому расписанию AES.
+///
+/// Для ключа, который собирается только в момент расшифровки, полезны
+/// `verify: schedule`, `region_filter: stack`/`rw` и `watch_seconds`.
+pub struct ScanProcessKeyStep;
+
+impl Default for ScanProcessKeyStep {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl ScanProcessKeyStep {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl crate::steps::StepExecutor for ScanProcessKeyStep {
+    fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
+        let pid = resolve_process_pid(step, context, "scan_process_key")?;
+        let job = build_key_search_job(step, context, "scan_process_key")?;
+
+        let filter_name = param_string(step, "region_filter")
+            .or_else(|| param_string(step, "regions"))
+            .unwrap_or_else(|| "all".to_string());
+        let filter = RegionFilter::parse(&filter_name)?;
+        let module_name = param_string(step, "module")
+            .or_else(|| param_string(step, "module_name"))
+            .map(|value| context.interpolate_string(&value));
+
+        let max_region_size = param_i64(step, "max_region_size")
+            .unwrap_or(0)
+            .max(0) as usize;
+        let chunk_size = param_i64(step, "chunk_size")
+            .or_else(|| param_i64(step, "read_chunk_size"))
+            .unwrap_or(8 * 1024 * 1024)
+            .max(4096) as usize;
+        let watch_seconds = param_i64(step, "watch_seconds")
+            .or_else(|| param_i64(step, "duration"))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let interval_ms = param_i64(step, "interval_ms")
+            .or_else(|| param_i64(step, "poll_interval_ms"))
+            .unwrap_or(250)
+            .max(10) as u64;
+
+        println!(
+            "[CRYPTO] RAM scan of pid {} (verify={:?}, filter={}, module={}, stride={}, chunk={} KiB, watch={}s)",
+            pid,
+            job.verification,
+            filter_name,
+            module_name.as_deref().unwrap_or("<all>"),
+            job.stride,
+            chunk_size / 1024,
+            watch_seconds
+        );
+
+        let started = Instant::now();
+        let mut pass = 0u32;
+
+        loop {
+            pass += 1;
+
+            // Карты памяти перечитываются на каждом проходе: heap/stack могут
+            // менять адреса, а для watch-режима важны свежие регионы.
+            let mut process = ProcessMemory::new(pid)?;
+            process.open()?;
+            let process_name = process.get_name().to_string();
+            let main_base = process.main_module_base();
+
+            println!("[CRYPTO] Pass {}: scanning regions...", pass);
+
+            if let Some(hit) = scan_process_for_key(
+                &process,
+                &job,
+                filter,
+                module_name.as_deref(),
+                max_region_size,
+                chunk_size,
+            )? {
+                let key_hex = hit.matched.key_hex();
+                println!(
+                    "[CRYPTO] Found {} key {} at 0x{:x} (region offset 0x{:x}, {})",
+                    job.algorithm.name(),
+                    key_hex,
+                    hit.address,
+                    hit.region_offset,
+                    hit.region.as_deref().unwrap_or("<anonymous>")
+                );
+
+                let module_offset = main_base
+                    .filter(|base| {
+                        match (
+                            process.find_region(hit.address),
+                            process.find_region(*base),
+                        ) {
+                            (Some(hit_region), Some(main_region)) => {
+                                hit_region.start == main_region.start
+                            }
+                            _ => false,
+                        }
+                    })
+                    .and_then(|base| hit.address.checked_sub(base));
+
+                if let Some(offset) = module_offset {
+                    println!("[CRYPTO] Module-relative address: 0x{:x}", offset);
+                }
+
+                let source = format!("pid {} ({})", pid, process_name);
+                store_found_key_details(
+                    step,
+                    context,
+                    &source,
+                    job.algorithm.name(),
+                    &hit.matched,
+                    Some(hit.address),
+                    // У анонимных регионов (стеки Wine/Proton) имени нет.
+                    // Подставляем метку, чтобы ${found_key_region} не остался
+                    // нераскрытым в отчёте.
+                    Some(hit.region.as_deref().unwrap_or("<anonymous>")),
+                );
+
+                if let Some(offset) = module_offset {
+                    context.set_variable(
+                        "found_key_module_offset",
+                        Value::Integer(offset as i64),
+                    );
+                }
+
+                return Ok(());
+            }
+
+            if watch_seconds == 0 || started.elapsed() >= Duration::from_secs(watch_seconds) {
+                break;
+            }
+
+            println!(
+                "[CRYPTO] Pass {}: key not found, retry in {} ms",
+                pass, interval_ms
+            );
+            std::thread::sleep(Duration::from_millis(interval_ms));
+        }
+
+        println!(
+            "[CRYPTO] No {} key found in pid {} after {} pass(es)",
+            job.algorithm.name(),
+            pid,
+            pass
+        );
+        store_not_found(
+            step,
+            context,
+            &format!("pid {}", pid),
+            job.algorithm.name(),
+        );
+
+        Ok(())
+    }
+
+    fn validate(&self, step: &StepConfig) -> Result<()> {
+        validate_key_search_step(step, "scan_process_key")
+    }
+}
+
+fn resolve_process_pid(
+    step: &StepConfig,
+    context: &ExecutionContext,
+    step_name: &str,
+) -> Result<u32> {
+    let process_name = ["process", "process_name", "name"]
+        .iter()
+        .find_map(|key| param_string(step, key))
+        .map(|value| context.interpolate_string(&value));
+
+    if let Some(name) = process_name {
+        return find_pid_by_name(&name)?.ok_or_else(|| {
+            FrameworkError::ProcessError(format!("Process '{}' is not running", name))
+        });
+    }
+
+    resolve_pid(step, context, step_name)
+}
+
+struct LiveKeyHit {
+    matched: KeyMatch,
+    address: u64,
+    region_offset: u64,
+    region: Option<String>,
+}
+
+fn scan_process_for_key(
+    process: &ProcessMemory,
+    job: &KeySearchJob,
+    filter: RegionFilter,
+    module_name: Option<&str>,
+    max_region_size: usize,
+    chunk_size: usize,
+) -> Result<Option<LiveKeyHit>> {
+    let regions = process.regions()?;
+    let span = job.window_span();
+    let overlap = span.saturating_sub(1);
+    let module_needle = module_name
+        .map(|name| name.trim().to_ascii_lowercase().replace('\\', "/"))
+        .filter(|name| !name.is_empty());
+    let mut scanned_regions = 0usize;
+    let mut scanned_bytes = 0u64;
+
+    for region in regions.iter().filter(|region| filter.matches(region)) {
+        if let Some(needle) = &module_needle {
+            let region_name = region
+                .name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .replace('\\', "/");
+            if !region_name.contains(needle) {
+                continue;
+            }
+        }
+
+        if max_region_size > 0 && region.size > max_region_size {
+            continue;
+        }
+
+        scanned_regions += 1;
+        let mut position = 0usize;
+
+        while position < region.size {
+            let remaining = region.size - position;
+            let read_len = remaining.min(chunk_size.saturating_add(overlap));
+            let address = region.start + position as u64;
+
+            let data = match process.read_bytes(address, read_len) {
+                Ok(data) => data,
+                Err(error) => {
+                    // Стек потока может начинаться с защищённой (guard)
+                    // страницы, хотя VMA в maps помечена rw: pread в таком
+                    // случае возвращает EIO. Пропускаем одну страницу, а не
+                    // весь регион — иначе одна нечитаемая страница скрывает
+                    // всё содержимое стека вместе с round keys.
+                    log::debug!(
+                        "scan_process_key: skip page 0x{:x}: {}",
+                        address,
+                        error
+                    );
+                    if remaining <= 0x1000 {
+                        break;
+                    }
+                    position += 0x1000;
+                    continue;
+                }
+            };
+
+            if data.len() < span {
+                // Короткое чтение: следующая страница уже не отображена.
+                // Пробуем продолжить со следующей страницы, если она есть.
+                if remaining <= 0x1000 {
+                    break;
+                }
+                position += 0x1000;
+                continue;
+            }
+
+            if let Some(found) = search_key_in_slice(&data, job)? {
+                let region_offset = position + found.offset;
+                return Ok(Some(LiveKeyHit {
+                    matched: found,
+                    address: region.start + region_offset as u64,
+                    region_offset: region_offset as u64,
+                    region: region.name.clone(),
+                }));
+            }
+
+            scanned_bytes += data.len() as u64;
+
+            let advance = if data.len() >= read_len {
+                chunk_size
+            } else {
+                data.len().max(0x1000)
+            };
+
+            if advance >= remaining {
+                break;
+            }
+            position += advance;
+        }
+    }
+
+    if scanned_regions == 0 {
+        println!(
+            "[CRYPTO] WARNING: no memory regions matched filter/module; check region_filter and module name"
+        );
+    }
+
+    println!(
+        "[CRYPTO] Scanned {} regions, {} MiB",
+        scanned_regions,
+        scanned_bytes / (1024 * 1024)
+    );
+
+    Ok(None)
+}
+
+struct BlockVerifyInput {
+    ciphertext: Vec<u8>,
+    iv: Vec<u8>,
+}
+
+/// Загружает шифртекст и IV для блочного шифра из параметров шага.
+///
+/// `ciphertext` может быть путём к файлу (с `ciphertext_offset` /
+/// `ciphertext_length`) либо hex/base64-строкой. `iv` берётся из параметра
+/// `iv`/`iv_hex` или из файла по `iv_offset`.
+fn load_block_input(
+    step: &StepConfig,
+    context: &ExecutionContext,
+    mode: BlockCipherMode,
+) -> Result<BlockVerifyInput> {
+    let ciphertext_value = verify_string(step, "ciphertext").ok_or_else(|| {
+        FrameworkError::StepError(
+            "bruteforce_key step requires 'ciphertext' (top-level or inside 'verify')"
+                .to_string(),
+        )
+    })?;
+    let ciphertext_value = context.interpolate_string(&ciphertext_value);
+    let trimmed = ciphertext_value.trim();
+
+    let mut file_data: Option<Vec<u8>> = None;
+    let ciphertext = if Path::new(trimmed).is_file() {
+        let data = std::fs::read(trimmed).map_err(|e| {
+            FrameworkError::StepError(format!(
+                "Failed to read ciphertext file '{}': {}",
+                trimmed, e
+            ))
+        })?;
+
+        let start = verify_i64(step, "ciphertext_offset").unwrap_or(0).max(0) as usize;
+        let end = match verify_i64(step, "ciphertext_length") {
+            Some(length) => start
+                .checked_add(length.max(0) as usize)
+                .ok_or_else(|| {
+                    FrameworkError::StepError(
+                        "ciphertext_offset + ciphertext_length overflows".to_string(),
+                    )
+                })?,
+            None => data.len(),
+        };
+        let ciphertext =
+            read_range(&data, start, end.saturating_sub(start), "ciphertext")?.to_vec();
+        file_data = Some(data);
+        ciphertext
+    } else {
+        decode_binary(trimmed, None, "ciphertext")?
+    };
+
+    if !mode.needs_iv() {
+        return Ok(BlockVerifyInput {
+            ciphertext,
+            iv: Vec::new(),
+        });
+    }
+
+    let iv = if let Some(value) =
+        verify_string(step, "iv").or_else(|| verify_string(step, "iv_hex"))
+    {
+        let value = context.interpolate_string(&value);
+        decode_binary(&value, Some(AES_BLOCK_LEN), "iv")?
+    } else if let Some(offset) = verify_i64(step, "iv_offset") {
+        let data = file_data.as_deref().ok_or_else(|| {
+            FrameworkError::StepError(
+                "bruteforce_key 'iv_offset' requires 'ciphertext' to be a file".to_string(),
+            )
+        })?;
+        read_range(data, offset.max(0) as usize, AES_BLOCK_LEN, "iv")?.to_vec()
+    } else {
+        return Err(FrameworkError::StepError(format!(
+            "bruteforce_key for {} requires 'iv' (or 'iv_hex'/'iv_offset')",
+            mode.name()
+        )));
+    };
+
+    Ok(BlockVerifyInput { ciphertext, iv })
+}
+
+/// Открывает файл дампа через mmap и запускает перебор.
+fn search_in_file(dump_file: &Path, job: &KeySearchJob) -> Result<Option<KeyMatch>> {
+    let file_size = std::fs::metadata(dump_file)
+        .map_err(|e| {
+            FrameworkError::StepError(format!(
+                "Failed to stat dump file '{}': {}",
+                dump_file.display(),
+                e
+            ))
+        })?
+        .len();
+
+    if file_size == 0 {
+        return Ok(None);
+    }
+
+    let file = File::open(dump_file).map_err(|e| {
+        FrameworkError::StepError(format!(
+            "Failed to open dump file '{}': {}",
+            dump_file.display(),
+            e
+        ))
+    })?;
+
+    // SAFETY: файл открыт только на чтение и не изменяется нами во время
+    // перебора. Срез mmap живёт дольше всех rayon-потоков.
+    let mmap = unsafe {
+        Mmap::map(&file).map_err(|e| {
+            FrameworkError::StepError(format!(
+                "Failed to mmap dump file '{}': {}",
+                dump_file.display(),
+                e
+            ))
+        })?
+    };
+
+    search_key_in_slice(&mmap, job)
 }
 
 struct VerifyInput {
@@ -505,9 +1201,23 @@ impl From<&KeyMatch> for FoundResult {
 fn store_found_key(
     step: &StepConfig,
     context: &mut ExecutionContext,
-    dump_file: &Path,
-    algorithm: AeadAlgorithm,
+    source: &str,
+    algorithm: &str,
     found: &KeyMatch,
+) {
+    store_found_key_details(step, context, source, algorithm, found, None, None);
+}
+
+/// Сохраняет найденный ключ. `address`/`region` используются RAM-сканером,
+/// когда известен виртуальный адрес совпадения.
+fn store_found_key_details(
+    step: &StepConfig,
+    context: &mut ExecutionContext,
+    source: &str,
+    algorithm: &str,
+    found: &KeyMatch,
+    address: Option<u64>,
+    region: Option<&str>,
 ) {
     let found = FoundResult::from(found);
     let mut fields = HashMap::new();
@@ -515,12 +1225,18 @@ fn store_found_key(
     fields.insert("offset".to_string(), Value::Integer(found.offset as i64));
     fields.insert(
         "algorithm".to_string(),
-        Value::String(algorithm.name().to_string()),
+        Value::String(algorithm.to_string()),
     );
-    fields.insert(
-        "dump_file".to_string(),
-        Value::String(dump_file.to_string_lossy().into_owned()),
-    );
+    fields.insert("source".to_string(), Value::String(source.to_string()));
+    if Path::new(source).is_file() {
+        fields.insert("dump_file".to_string(), Value::String(source.to_string()));
+    }
+    if let Some(address) = address {
+        fields.insert("address".to_string(), Value::Integer(address as i64));
+    }
+    if let Some(region) = region {
+        fields.insert("region".to_string(), Value::String(region.to_string()));
+    }
     fields.insert("found".to_string(), Value::Boolean(true));
 
     let value = Value::Object(fields);
@@ -533,26 +1249,32 @@ fn store_found_key(
         "found_key_offset",
         Value::Integer(found.offset as i64),
     );
+    if let Some(address) = address {
+        context.set_variable("found_key_address", Value::Integer(address as i64));
+    }
+    if let Some(region) = region {
+        context.set_variable("found_key_region", Value::String(region.to_string()));
+    }
     context.set_variable("candidate_keys", Value::Array(vec![value]));
 }
 
 fn store_not_found(
     step: &StepConfig,
     context: &mut ExecutionContext,
-    dump_file: &Path,
-    algorithm: AeadAlgorithm,
+    source: &str,
+    algorithm: &str,
 ) {
     let mut fields = HashMap::new();
     fields.insert("key_hex".to_string(), Value::Null);
     fields.insert("offset".to_string(), Value::Null);
     fields.insert(
         "algorithm".to_string(),
-        Value::String(algorithm.name().to_string()),
+        Value::String(algorithm.to_string()),
     );
-    fields.insert(
-        "dump_file".to_string(),
-        Value::String(dump_file.to_string_lossy().into_owned()),
-    );
+    fields.insert("source".to_string(), Value::String(source.to_string()));
+    if Path::new(source).is_file() {
+        fields.insert("dump_file".to_string(), Value::String(source.to_string()));
+    }
     fields.insert("found".to_string(), Value::Boolean(false));
     let value = Value::Object(fields);
 
@@ -805,6 +1527,7 @@ fn virtual_address_for_offset(dump_file: &Path, file_offset: u64) -> Option<u64>
 mod tests {
     use super::*;
     use crate::config::ActionType;
+    use crate::memory::blockcipher;
     use crate::steps::StepExecutor;
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -914,6 +1637,143 @@ mod tests {
                 .ok()
                 .and_then(Value::as_str),
             Some(hex::encode(&key).as_str())
+        );
+    }
+
+    #[test]
+    fn bruteforce_key_finds_aes256_ecb_key_planted_in_dump() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64 ^ std::process::id() as u64;
+        let key: Vec<u8> = (0..32)
+            .map(|_| (xorshift64(&mut seed) >> 24) as u8)
+            .collect();
+        let plaintext = b"READY OR NOT PAK ENTRY HEADER #1".to_vec();
+        let ciphertext =
+            blockcipher::encrypt(BlockCipherMode::Aes256Ecb, &key, &[], &plaintext)
+                .expect("encryption should succeed");
+
+        const DUMP_SIZE: usize = 256 * 1024;
+        const KEY_OFFSET: usize = 150_000;
+
+        let mut dump = vec![0u8; DUMP_SIZE];
+        for byte in dump.iter_mut() {
+            *byte = (xorshift64(&mut seed) >> 24) as u8;
+        }
+        dump[KEY_OFFSET..KEY_OFFSET + key.len()].copy_from_slice(&key);
+
+        let mut temp = tempfile::NamedTempFile::new().expect("temp file");
+        temp.write_all(&dump).expect("write dump");
+        temp.flush().expect("flush dump");
+
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            "dump_file".to_string(),
+            Value::String(temp.path().to_string_lossy().into_owned()),
+        );
+        parameters.insert(
+            "cipher".to_string(),
+            Value::String("aes-256-ecb".to_string()),
+        );
+        parameters.insert(
+            "ciphertext".to_string(),
+            Value::String(hex::encode(&ciphertext)),
+        );
+        parameters.insert(
+            "expected_plaintext_hex".to_string(),
+            Value::String(hex::encode(&plaintext)),
+        );
+        parameters.insert("stride".to_string(), Value::Integer(1));
+        parameters.insert("min_unique_bytes".to_string(), Value::Integer(0));
+
+        let step = StepConfig {
+            id: "find_aes_key".to_string(),
+            name: "Find AES key".to_string(),
+            action: ActionType::BruteforceKey,
+            parameters,
+            depends_on: Vec::new(),
+            condition: None,
+            store_as: Some("found".to_string()),
+            timeout: None,
+        };
+
+        let mut context = ExecutionContext::new();
+        BruteforceKeyStep::new()
+            .execute(&step, &mut context)
+            .expect("bruteforce_key step should succeed");
+
+        let found = context.get_variable("found").expect("found variable");
+        let Value::Object(fields) = found else {
+            panic!("found should be an object");
+        };
+
+        assert_eq!(fields.get("found").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            fields.get("key_hex").and_then(Value::as_str),
+            Some(hex::encode(&key).as_str())
+        );
+        assert_eq!(
+            fields.get("offset").and_then(Value::as_i64),
+            Some(KEY_OFFSET as i64)
+        );
+        assert_eq!(
+            fields.get("algorithm").and_then(Value::as_str),
+            Some("aes-256-ecb")
+        );
+    }
+
+    #[test]
+    fn bruteforce_key_finds_aes_schedule_without_plaintext() {
+        let key: Vec<u8> = (0..32).map(|value| (value * 13 + 5) as u8).collect();
+        let schedule = blockcipher::expand_key_schedule(&key).expect("schedule");
+
+        let mut dump = vec![0x11u8; 64 * 1024];
+        dump[20_000..20_000 + schedule.len()].copy_from_slice(&schedule);
+
+        let mut temp = tempfile::NamedTempFile::new().expect("temp file");
+        temp.write_all(&dump).expect("write dump");
+        temp.flush().expect("flush dump");
+
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            "dump_file".to_string(),
+            Value::String(temp.path().to_string_lossy().into_owned()),
+        );
+        parameters.insert(
+            "cipher".to_string(),
+            Value::String("aes-256-ecb".to_string()),
+        );
+        parameters.insert("verify".to_string(), Value::String("schedule".to_string()));
+        parameters.insert("stride".to_string(), Value::Integer(1));
+        parameters.insert("min_unique_bytes".to_string(), Value::Integer(0));
+
+        let step = StepConfig {
+            id: "find_key_schedule".to_string(),
+            name: "Find AES key schedule".to_string(),
+            action: ActionType::BruteforceKey,
+            parameters,
+            depends_on: Vec::new(),
+            condition: None,
+            store_as: Some("found".to_string()),
+            timeout: None,
+        };
+
+        let mut context = ExecutionContext::new();
+        BruteforceKeyStep::new()
+            .execute(&step, &mut context)
+            .expect("key-schedule step should succeed");
+
+        let found = context.get_variable("found").expect("found variable");
+        let Value::Object(fields) = found else {
+            panic!("found should be an object");
+        };
+
+        assert_eq!(fields.get("found").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            fields.get("key_hex").and_then(Value::as_str),
+            Some(hex::encode(&key).as_str())
+        );
+        assert_eq!(
+            fields.get("offset").and_then(Value::as_i64),
+            Some(20_000)
         );
     }
 

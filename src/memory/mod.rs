@@ -4,6 +4,7 @@
 
 pub mod process;
 pub mod aead;
+pub mod blockcipher;
 pub mod dump;
 pub mod bruteforce;
 pub mod scanner;
