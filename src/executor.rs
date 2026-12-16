@@ -50,6 +50,7 @@ impl PipelineExecutor {
                 context.set_variable(key, value.clone());
             }
         }
+        context.init_target(config.target.as_ref())?;
         
         println!("=== Starting Sequential Pipeline Execution ===");
         
@@ -92,8 +93,6 @@ impl PipelineExecutor {
 // Добавляем Clone для StepRegistry
 impl Clone for StepRegistry {
     fn clone(&self) -> Self {
-        // В реальном коде нужно использовать Arc для исполнителей
-        // Для MVP создаем новый реестр
-        Self::new()
+        self.clone_shared()
     }
 }

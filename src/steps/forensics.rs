@@ -18,7 +18,7 @@ use crate::memory::bruteforce::{
 use crate::memory::dump::{dump_process_memory, DumpOptions, DumpReport, RegionFilter};
 use crate::memory::process::ProcessMemory;
 use crate::memory::MemoryBackend;
-use crate::steps::common::resolve_pid;
+use crate::steps::common::{resolve_backend, resolve_pid};
 use crate::steps::process::find_pid_by_name;
 use base64::engine::general_purpose::{
     STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
@@ -48,7 +48,7 @@ impl DumpMemoryStep {
 
 impl crate::steps::StepExecutor for DumpMemoryStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        let pid = resolve_pid(step, context, "dump_memory")?;
+        let backend = resolve_backend(step, context, "dump_memory")?;
 
         let output = param_string(step, "output_file")
             .or_else(|| param_string(step, "output"))
@@ -75,13 +75,9 @@ impl crate::steps::StepExecutor for DumpMemoryStep {
             ..DumpOptions::default()
         };
 
-        let mut process = ProcessMemory::new(pid)?;
-        process.open()?;
-
         println!(
-            "[DUMP] Dumping pid {} ({}) with region_filter={:?}, max_size={}",
-            pid,
-            process.get_name(),
+            "[DUMP] Dumping {} with region_filter={:?}, max_size={}",
+            backend.get_name(),
             region_filter,
             if max_size == 0 {
                 "unlimited".to_string()
@@ -91,7 +87,7 @@ impl crate::steps::StepExecutor for DumpMemoryStep {
         );
 
         let output_path = PathBuf::from(&output);
-        let report = dump_process_memory(&process, &output_path, &options)?;
+        let report = dump_process_memory(backend.as_ref(), &output_path, &options)?;
 
         println!(
             "[DUMP] Wrote {} bytes from {} regions to {}",

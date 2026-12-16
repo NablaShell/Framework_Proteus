@@ -3,6 +3,7 @@
 // See LICENSE file for details.
 
 pub mod api;
+pub mod binary_api;
 pub mod io_crypto;
 pub mod registry;
 

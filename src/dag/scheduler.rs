@@ -26,12 +26,15 @@ impl DagScheduler {
     pub fn execute(&self, config: &Config, dag: &DagBuilder) -> Result<ExecutionContext> {
         let context = Arc::new(RwLock::new(ExecutionContext::new()));
         
-        // Устанавливаем глобальные переменные
-        if let Some(variables) = &config.variables {
+        // Устанавливаем глобальные переменные и целевой бэкенд
+        {
             let mut ctx = context.write();
-            for (key, value) in variables {
-                ctx.set_variable(key, value.clone());
+            if let Some(variables) = &config.variables {
+                for (key, value) in variables {
+                    ctx.set_variable(key, value.clone());
+                }
             }
+            ctx.init_target(config.target.as_ref())?;
         }
         
         println!("=== Starting DAG Pipeline Execution ===");
@@ -118,63 +121,93 @@ impl DagScheduler {
         step: &crate::config::StepConfig,
         context: &Arc<RwLock<ExecutionContext>>,
     ) -> Result<()> {
-        // Проверяем условие выполнения
-        if let Some(condition) = &step.condition {
+        let base_context = {
             let ctx = context.read();
-            let condition_result = self.evaluate_condition(condition, &ctx)?;
-            drop(ctx); // Освобождаем блокировку
-            
-            if !condition_result {
-                println!("[SKIP] Step '{}' skipped (condition not met)", step.name);
-                return Ok(());
+            if let Some(condition) = &step.condition {
+                let condition_result = self.evaluate_condition(condition, &ctx)?;
+                if !condition_result {
+                    println!("[SKIP] Step '{}' skipped (condition not met)", step.name);
+                    return Ok(());
+                }
             }
-        }
-        
-        // Получаем исполнителя для действия
-        let executor = self.registry.get(&step.action.to_string())
+            ctx.clone()
+        };
+
+        let executor = self.registry.get_arc(&step.action.to_string())
             .ok_or_else(|| FrameworkError::StepError(
                 format!("No executor found for action: {:?}", step.action)
             ))?;
-        
-        // Валидация шага
+
         executor.validate(step)?;
-        
-        // Выполнение с таймаутом
+
+        let mut result_context: Option<ExecutionContext> = None;
         let start = std::time::Instant::now();
-        
-        // Блокируем контекст на время выполнения
-        let mut ctx = context.write();
-        let result = executor.execute(step, &mut ctx);
-        let duration = start.elapsed();
-        
-        // Проверяем таймаут
-        if let Some(timeout_ms) = step.timeout {
-            if duration.as_millis() > timeout_ms as u128 {
-                return Err(FrameworkError::StepError(
-                    format!("Step '{}' timed out after {}ms (limit: {}ms)", 
-                            step.name, duration.as_millis(), timeout_ms)
-                ));
+
+        let result = if let Some(timeout_ms) = step.timeout {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let thread_step = step.clone();
+            let thread_executor = Arc::clone(&executor);
+            let mut thread_context = base_context.clone();
+
+            std::thread::spawn(move || {
+                let exec_result = thread_executor.execute(&thread_step, &mut thread_context);
+                let _ = sender.send((exec_result, thread_context));
+            });
+
+            match receiver.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
+                Ok((exec_result, ctx_after)) => {
+                    result_context = Some(ctx_after);
+                    exec_result
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FrameworkError::StepError(
+                    format!(
+                        "Step '{}' timed out after {}ms (limit: {}ms)",
+                        step.name,
+                        start.elapsed().as_millis(),
+                        timeout_ms
+                    )
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(FrameworkError::StepError(
+                    format!("Step '{}' worker terminated unexpectedly", step.name)
+                )),
             }
-        }
-        
-        // Сохраняем результат
-        let step_result = match &result {
-            Ok(()) => crate::context::StepResult {
-                success: true,
-                output: None,
-                duration,
-                message: None,
-            },
-            Err(e) => crate::context::StepResult {
-                success: false,
-                output: None,
-                duration,
-                message: Some(e.to_string()),
-            },
+        } else {
+            let mut local_context = base_context.clone();
+            let exec_result = executor.execute(step, &mut local_context);
+            result_context = Some(local_context);
+            exec_result
         };
-        
-        ctx.set_step_result(&step.id, step_result);
-        
+        let duration = start.elapsed();
+
+        {
+            let mut ctx = context.write();
+            if result.is_ok() {
+                if let Some(updated) = &result_context {
+                    for (key, value) in updated.get_all_variables() {
+                        if base_context.get_all_variables().get(key) != Some(value) {
+                            ctx.set_variable(key, value.clone());
+                        }
+                    }
+                }
+            }
+
+            let step_result = match &result {
+                Ok(()) => crate::context::StepResult {
+                    success: true,
+                    output: None,
+                    duration,
+                    message: None,
+                },
+                Err(e) => crate::context::StepResult {
+                    success: false,
+                    output: None,
+                    duration,
+                    message: Some(e.to_string()),
+                },
+            };
+            ctx.set_step_result(&step.id, step_result);
+        }
+
         result
     }
     
@@ -204,5 +237,73 @@ impl DagScheduler {
         
         // Если нет оператора, проверяем на true/false
         Ok(matches!(interpolated.to_lowercase().as_str(), "true" | "yes" | "1"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_from(yaml: &str) -> Config {
+        Config::parse(yaml).expect("valid test config")
+    }
+
+    #[test]
+    fn parallel_steps_run_concurrently() {
+        let config = config_from(
+            r#"
+version: "1.0"
+pipeline:
+  - id: "first"
+    name: "First sleep"
+    action: "sleep"
+    parameters:
+      duration_ms: 200
+  - id: "second"
+    name: "Second sleep"
+    action: "sleep"
+    parameters:
+      duration_ms: 200
+"#,
+        );
+
+        let started = std::time::Instant::now();
+        crate::PipelineExecutor::new()
+            .execute(&config)
+            .expect("pipeline should succeed");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(350),
+            "parallel steps were serialized: elapsed {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn hanging_step_aborts_on_timeout() {
+        let config = config_from(
+            r#"
+version: "1.0"
+pipeline:
+  - id: "slow"
+    name: "Slow sleep"
+    action: "sleep"
+    parameters:
+      duration_ms: 500
+    timeout: 50
+"#,
+        );
+
+        let started = std::time::Instant::now();
+        let result = crate::PipelineExecutor::new().execute(&config);
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "timed out step should fail");
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "timeout was not enforced promptly: elapsed {:?}",
+            elapsed
+        );
     }
 }

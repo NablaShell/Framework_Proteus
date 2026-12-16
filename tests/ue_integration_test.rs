@@ -8,7 +8,7 @@ use std::process::Command;
 #[test]
 fn test_ue_scan_with_python_process() {
     // Запускаем простой Python процесс
-    let child = Command::new("python3")
+    let mut child = Command::new("python3")
         .arg("-c")
         .arg("import time; time.sleep(10)")
         .spawn()
@@ -37,6 +37,7 @@ pipeline:
 
     // Убиваем процесс
     let _ = Command::new("kill").arg(pid.to_string()).status();
+    let _ = child.wait();
 
     // Python процесс доступен для чтения (тот же пользователь)
     assert!(result.is_ok());

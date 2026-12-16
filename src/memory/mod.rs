@@ -6,8 +6,10 @@ pub mod process;
 pub mod aead;
 pub mod blockcipher;
 pub mod dump;
+pub mod file;
 pub mod bruteforce;
 pub mod scanner;
+pub mod strings;
 
 use crate::error::Result;
 use std::ops::Range;
@@ -34,6 +36,14 @@ pub trait MemoryBackend: Send + Sync {
 
     /// Возвращает имя процесса или файла
     fn get_name(&self) -> &str;
+
+    /// Сохраняет изменённый образ в файл (поддерживается файловыми бэкендами).
+    fn save_to_file(&self, _path: &std::path::Path) -> Result<()> {
+        Err(crate::error::FrameworkError::MemoryError(format!(
+            "Saving to file is not supported by backend '{}'",
+            self.get_name()
+        )))
+    }
 
     /// Устаревшее имя для [`MemoryBackend::regions`], сохранено для
     /// совместимости с существующими шагами пайплайна.

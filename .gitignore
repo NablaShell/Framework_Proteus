@@ -62,3 +62,6 @@ Cargo.lock
 test_output/
 coverage/
 htmlcov/
+
+# ===== Playground =====
+playground/

@@ -16,8 +16,7 @@ impl StepExecutor for PrintStep {
             .get("message")
             .ok_or_else(|| FrameworkError::StepError("Missing 'message' parameter".to_string()))?;
 
-        // Используем рекурсивную интерполяцию
-        let interpolated = interpolate_recursive(&message.to_string_value(), context, 0);
+        let interpolated = context.interpolate_string(&message.to_string_value());
         println!("[PRINT] {}", interpolated);
 
         if let Some(store_as) = &step.store_as {
@@ -35,32 +34,4 @@ impl StepExecutor for PrintStep {
         }
         Ok(())
     }
-}
-
-// Рекурсивная интерполяция
-fn interpolate_recursive(input: &str, context: &ExecutionContext, depth: usize) -> String {
-    if depth > 10 {
-        return input.to_string();
-    }
-
-    let mut result = input.to_string();
-    let mut changed = true;
-
-    while changed {
-        changed = false;
-
-        for (key, value) in context.get_all_variables() {
-            let pattern = format!("${{{}}}", key);
-            if result.contains(&pattern) {
-                result = result.replace(&pattern, &value.to_string_value());
-                changed = true;
-            }
-        }
-
-        if !result.contains("${") {
-            break;
-        }
-    }
-
-    result
 }

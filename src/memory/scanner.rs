@@ -110,19 +110,27 @@ impl AobScanner {
     ) -> Result<Vec<ScanResult>> {
         let mut results = Vec::new();
 
-        // Читаем регион частями для экономии памяти
-        let chunk_size = 1024 * 1024; // 1MB
-        let mut offset = region.start;
+        // Читаем регион частями для экономии памяти. Каждый чанк захватывает
+        // overlap длиной pattern.len() - 1, чтобы не терять совпадения на границе.
+        let chunk_size: usize = 1024 * 1024; // 1MB
+        let overlap = self.pattern.len().saturating_sub(1);
+        let mut chunk_start = region.start;
 
-        while offset < region.end {
-            let size = std::cmp::min(chunk_size, (region.end - offset) as usize);
+        while chunk_start < region.end {
+            let remaining = (region.end - chunk_start) as usize;
+            let read_size = remaining.min(chunk_size.saturating_add(overlap));
+            let chunk_end = chunk_start
+                .saturating_add(chunk_size as u64)
+                .min(region.end);
 
-            if let Ok(data) = memory.read_bytes(offset, size) {
-                let matches = self.find_matches(&data, offset);
-                results.extend(matches);
+            if let Ok(data) = memory.read_bytes(chunk_start, read_size) {
+                let matches = self.find_matches(&data, chunk_start);
+                // Каждый адрес принадлежит ровно одному чанку: совпадения,
+                // попавшие в overlap, будут найдены следующим чанком.
+                results.extend(matches.into_iter().filter(|m| m.address < chunk_end));
             }
 
-            offset += size as u64;
+            chunk_start = chunk_end;
         }
 
         Ok(results)
@@ -218,5 +226,69 @@ mod tests {
     fn test_to_string_pattern() {
         let scanner = AobScanner::new("48 8B ?? ?? 8B").unwrap();
         assert_eq!(scanner.to_string_pattern(), "48 8B ?? ?? 8B");
+    }
+
+    #[test]
+    fn test_scan_region_matches_across_chunk_boundary() {
+        let chunk_size = 1024 * 1024;
+        let base = 0x1000;
+        let mut data = vec![0u8; chunk_size + 64];
+        let pattern_offset = chunk_size - 4;
+        let pattern_bytes = [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44];
+        data[pattern_offset..pattern_offset + pattern_bytes.len()]
+            .copy_from_slice(&pattern_bytes);
+
+        struct MockMemory {
+            base: u64,
+            data: Vec<u8>,
+        }
+
+        impl MemoryAccessor for MockMemory {
+            fn read_bytes(&self, address: u64, size: usize) -> Result<Vec<u8>> {
+                let start = address
+                    .checked_sub(self.base)
+                    .ok_or_else(|| FrameworkError::MemoryError("below base".to_string()))?
+                    as usize;
+                let end = start.saturating_add(size).min(self.data.len());
+                if start >= end {
+                    return Err(FrameworkError::MemoryError("out of range".to_string()));
+                }
+                Ok(self.data[start..end].to_vec())
+            }
+
+            fn write_bytes(&self, _address: u64, _data: &[u8]) -> Result<()> {
+                Err(FrameworkError::MemoryError("read-only".to_string()))
+            }
+
+            fn regions(&self) -> Result<Vec<MemoryRegion>> {
+                Ok(vec![MemoryRegion {
+                    start: self.base,
+                    end: self.base + self.data.len() as u64,
+                    size: self.data.len(),
+                    permissions: crate::memory::Permissions::new(true, false, false),
+                    name: None,
+                }])
+            }
+
+            fn base_address(&self) -> Result<u64> {
+                Ok(self.base)
+            }
+
+            fn is_readable(&self, address: u64) -> bool {
+                address >= self.base && address < self.base + self.data.len() as u64
+            }
+
+            fn get_name(&self) -> &str {
+                "mock"
+            }
+        }
+
+        let memory = MockMemory { base, data };
+        let scanner = AobScanner::new("DE AD BE EF 11 22 33 44").unwrap();
+        let region = &memory.regions().unwrap()[0];
+        let matches = scanner.scan_region(&memory, region).unwrap();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].address, base + pattern_offset as u64);
     }
 }

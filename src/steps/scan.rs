@@ -8,6 +8,7 @@ use crate::error::{FrameworkError, Result};
 use crate::memory::process::ProcessMemory;
 use crate::memory::scanner::AobScanner;
 use crate::memory::MemoryAccessor;
+use crate::steps::common::{resolve_backend, resolve_pid};
 use crate::steps::StepExecutor;
 
 pub struct ScanStep;
@@ -35,29 +36,16 @@ impl StepExecutor for ScanStep {
                 FrameworkError::StepError("Scan step requires 'pattern' parameter".to_string())
             })?;
 
-        let pid = step
-            .parameters
-            .get("pid")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                context
-                    .get_variable("last_pid")
-                    .ok()
-                    .and_then(|v| v.as_i64())
-            })
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "Scan step requires 'pid' parameter or 'last_pid' variable".to_string(),
-                )
-            })?;
+        let backend = resolve_backend(step, context, "scan")?;
 
-        println!("[SCAN] Scanning process {} for pattern '{}'", pid, pattern);
-
-        let mut process = ProcessMemory::new(pid as u32)?;
-        process.open()?;
+        println!(
+            "[SCAN] Scanning {} for pattern '{}'",
+            backend.get_name(),
+            pattern
+        );
 
         let scanner = AobScanner::new(&pattern)?;
-        let results = scanner.scan(&process)?;
+        let results = scanner.scan(backend.as_ref())?;
 
         let addresses: Vec<Value> = results
             .iter()
@@ -135,28 +123,14 @@ impl StepExecutor for ScanXorStep {
                 )
             })?;
 
-        let pid = step
-            .parameters
-            .get("pid")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                context
-                    .get_variable("last_pid")
-                    .ok()
-                    .and_then(|v| v.as_i64())
-            })
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "ScanXor step requires 'pid' parameter or 'last_pid' variable".to_string(),
-                )
-            })?;
+        let pid = resolve_pid(step, context, "scan_xor")?;
 
         println!(
             "[SCAN_XOR] Scanning process {} for XOR pairs (target={})",
             pid, target_value
         );
 
-        let process = ProcessMemory::new(pid as u32)?;
+        let process = ProcessMemory::new(pid)?;
 
         // Получаем heap регион
         let regions = process.get_memory_regions()?;

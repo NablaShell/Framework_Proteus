@@ -173,6 +173,7 @@ pub fn create_api_table<'lua>(
     api.set("json_decode", json_decode)?;
     
     crate::luajit_engine::io_crypto::register(lua, &api, context)?;
+    crate::luajit_engine::binary_api::register(lua, &api, context)?;
 
     Ok(api)
 }

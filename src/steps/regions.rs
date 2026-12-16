@@ -9,9 +9,8 @@ use crate::config::{StepConfig, Value};
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::memory::dump::RegionFilter;
-use crate::memory::process::ProcessMemory;
-use crate::memory::{MemoryBackend, MemoryRegion};
-use crate::steps::common::resolve_pid;
+use crate::memory::MemoryRegion;
+use crate::steps::common::resolve_backend;
 use crate::steps::StepExecutor;
 use std::collections::HashMap;
 
@@ -38,7 +37,7 @@ impl MemoryRegionsStep {
 
 impl StepExecutor for MemoryRegionsStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        let pid = resolve_pid(step, context, "memory_regions")?;
+        let backend = resolve_backend(step, context, "memory_regions")?;
 
         let filter_name = param_string(step, "region_filter")
             .or_else(|| param_string(step, "regions"))
@@ -46,17 +45,15 @@ impl StepExecutor for MemoryRegionsStep {
             .unwrap_or_else(|| "all".to_string());
         let filter = RegionFilter::parse(&filter_name)?;
 
-        let process = ProcessMemory::new(pid)?;
-        let all_regions = process.regions()?;
+        let all_regions = backend.regions()?;
         let regions: Vec<&MemoryRegion> = all_regions
             .iter()
             .filter(|region| filter.matches(region))
             .collect();
 
         println!(
-            "[MEMORY] Regions for pid {} ({}), filter={}: {} of {} regions",
-            pid,
-            process.get_name(),
+            "[MEMORY] Regions for {} (filter={}): {} of {} regions",
+            backend.get_name(),
             filter_name,
             regions.len(),
             all_regions.len()
@@ -72,7 +69,9 @@ impl StepExecutor for MemoryRegionsStep {
             Value::Integer(count as i64),
         );
         context.set_variable("memory_regions_count", Value::Integer(count as i64));
-        context.set_variable("last_regions_pid", Value::Integer(pid as i64));
+        if let Ok(pid) = crate::steps::common::resolve_pid(step, context, "memory_regions") {
+            context.set_variable("last_regions_pid", Value::Integer(pid as i64));
+        }
 
         Ok(())
     }

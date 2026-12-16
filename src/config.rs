@@ -86,6 +86,7 @@ pub enum ActionType {
     UEScan,
     #[serde(rename = "ue_walk_objects")]
     UEWalkObjects,
+    ExtractStrings,
 }
 
 impl fmt::Display for ActionType {
@@ -116,12 +117,13 @@ impl fmt::Display for ActionType {
             ActionType::ScanProcessKey => "scan_process_key",
             ActionType::UEScan => "ue_scan",
             ActionType::UEWalkObjects => "ue_walk_objects",
+            ActionType::ExtractStrings => "extract_strings",
         };
         write!(f, "{}", action_str)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum Value {
     String(String),

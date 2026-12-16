@@ -13,11 +13,13 @@ pub mod memory;
 pub mod forensics;
 pub mod regions;
 pub mod process;  
+pub mod strings;
 pub mod ue_steps;  
 
 mod common;
 
 use crate::config::StepConfig;
+use std::sync::Arc;
 use crate::context::ExecutionContext;
 use crate::error::Result;
 
@@ -27,7 +29,7 @@ pub trait StepExecutor: Send + Sync {
 }
 
 pub struct StepRegistry {
-    executors: std::collections::HashMap<String, Box<dyn StepExecutor>>,
+    executors: std::collections::HashMap<String, Arc<dyn StepExecutor>>,
 }
 
 impl Default for StepRegistry {
@@ -76,15 +78,26 @@ impl StepRegistry {
 		// EU steps
 		registry.register("ue_scan", Box::new(ue_steps::UEScanStep::new()));
 		registry.register("ue_walk_objects", Box::new(ue_steps::UEWalkObjectsStep::new()));
+		registry.register("extract_strings", Box::new(strings::ExtractStringsStep::new()));
 		       
         registry
     }
     
     pub fn register(&mut self, name: &str, executor: Box<dyn StepExecutor>) {
-        self.executors.insert(name.to_string(), executor);
+        self.executors.insert(name.to_string(), Arc::from(executor));
     }
     
     pub fn get(&self, name: &str) -> Option<&dyn StepExecutor> {
         self.executors.get(name).map(|e| e.as_ref())
+    }
+
+    pub fn get_arc(&self, name: &str) -> Option<Arc<dyn StepExecutor>> {
+        self.executors.get(name).cloned()
+    }
+
+    pub fn clone_shared(&self) -> Self {
+        Self {
+            executors: self.executors.clone(),
+        }
     }
 }

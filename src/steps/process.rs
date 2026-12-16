@@ -5,6 +5,7 @@
 use crate::config::{StepConfig, Value};
 use crate::context::ExecutionContext;
 use crate::error::{FrameworkError, Result};
+use crate::steps::common::resolve_pid;
 use crate::steps::StepExecutor;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -670,21 +671,18 @@ pub struct KillProcessStep;
 
 impl StepExecutor for KillProcessStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        let pid = step.parameters.get("pid")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                context.get_variable("last_pid")
-                    .ok()
-                    .and_then(|v| v.as_i64())
-            })
-            .ok_or_else(|| FrameworkError::StepError(
-                "KillProcess step requires 'pid' parameter or 'last_pid' variable".to_string()
-            ))?;
-        
+        let pid = resolve_pid(step, context, "kill_process")?;
+
         #[cfg(target_os = "linux")]
         {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            // SAFETY: libc::kill accepts any pid_t and does not dereference pointers.
+            let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(FrameworkError::ProcessError(format!(
+                    "Failed to send SIGTERM to PID {}: {}",
+                    pid, error
+                )));
             }
             println!("[PROCESS] Sent SIGTERM to PID {}", pid);
         }
@@ -699,7 +697,7 @@ impl StepExecutor for KillProcessStep {
             // SAFETY: TerminateProcess принимает валидный хендл, открытый с
             // PROCESS_TERMINATE, и закрывается через CloseHandle на всех путях.
             unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
                 if handle == 0 {
                     return Err(FrameworkError::ProcessError(format!(
                         "OpenProcess(PROCESS_TERMINATE) failed for PID {}",
@@ -719,7 +717,14 @@ impl StepExecutor for KillProcessStep {
             }
             println!("[PROCESS] Terminated PID {}", pid);
         }
-        
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            return Err(FrameworkError::ProcessError(
+                "Kill process is not supported on this platform".to_string(),
+            ));
+        }
+
         Ok(())
     }
     

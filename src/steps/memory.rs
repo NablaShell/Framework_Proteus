@@ -5,8 +5,7 @@
 use crate::config::{StepConfig, Value};
 use crate::context::ExecutionContext;
 use crate::error::{FrameworkError, Result};
-use crate::memory::process::ProcessMemory;
-use crate::memory::MemoryAccessor;
+use crate::steps::common::{resolve_address_param, resolve_backend};
 use crate::steps::StepExecutor;
 
 /// Шаг для чтения памяти
@@ -22,92 +21,11 @@ impl ReadMemoryStep {
     pub fn new() -> Self {
         Self
     }
-
-    fn resolve_address(step: &StepConfig, context: &ExecutionContext) -> Result<u64> {
-        if let Some(addr_value) = step.parameters.get("address") {
-            match addr_value {
-                Value::Integer(i) => Ok(*i as u64),
-                Value::Array(arr) => {
-                    // Берем первый элемент массива
-                    arr.first()
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as u64)
-                        .ok_or_else(|| {
-                            FrameworkError::StepError("Address array is empty".to_string())
-                        })
-                }
-                Value::String(s) => {
-                    // Проверяем, есть ли прямая индексация
-                    if s.contains("${") {
-                        // Извлекаем имя переменной и индекс
-                        // Например: ${flag_addresses[0]}
-                        let content = s.trim_start_matches("${").trim_end_matches("}");
-
-                        if let Some(bracket_pos) = content.find('[') {
-                            let var_name = &content[..bracket_pos];
-                            let index_str = &content[bracket_pos + 1..content.len() - 1];
-
-                            if let Ok(index) = index_str.parse::<usize>() {
-                                // Получаем массив из контекста
-                                if let Ok(value) = context.get_variable(var_name) {
-                                    if let Value::Array(arr) = value {
-                                        if let Some(item) = arr.get(index) {
-                                            return item.as_i64().map(|v| v as u64).ok_or_else(
-                                                || {
-                                                    FrameworkError::StepError(format!(
-                                                        "Array element {} is not an integer",
-                                                        index
-                                                    ))
-                                                },
-                                            );
-                                        } else {
-                                            return Err(FrameworkError::StepError(format!(
-                                                "Array index {} out of bounds",
-                                                index
-                                            )));
-                                        }
-                                    } else {
-                                        return Err(FrameworkError::StepError(format!(
-                                            "Variable '{}' is not an array",
-                                            var_name
-                                        )));
-                                    }
-                                } else {
-                                    return Err(FrameworkError::StepError(format!(
-                                        "Variable '{}' not found",
-                                        var_name
-                                    )));
-                                }
-                            }
-                        }
-                    }
-
-                    // Интерполируем обычную строку
-                    let interpolated = context.interpolate_string(s);
-
-                    // Пробуем распарсить как число
-                    interpolated.parse::<u64>().map_err(|e| {
-                        FrameworkError::StepError(format!(
-                            "Invalid address '{}': {}",
-                            interpolated, e
-                        ))
-                    })
-                }
-                _ => Err(FrameworkError::StepError(
-                    "Invalid address type".to_string(),
-                )),
-            }
-        } else {
-            Err(FrameworkError::StepError(
-                "ReadMemory step requires 'address' parameter".to_string(),
-            ))
-        }
-    }
 }
 
 impl StepExecutor for ReadMemoryStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        let address = Self::resolve_address(step, context)?;
+        let address = resolve_address_param(step, context, "read_memory")?;
 
         let size = step
             .parameters
@@ -117,27 +35,10 @@ impl StepExecutor for ReadMemoryStep {
                 FrameworkError::StepError("ReadMemory step requires 'size' parameter".to_string())
             })?;
 
-        // Получаем PID
-        let pid = step
-            .parameters
-            .get("pid")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                context
-                    .get_variable("last_pid")
-                    .ok()
-                    .and_then(|v| v.as_i64())
-            })
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "ReadMemory step requires 'pid' parameter or 'last_pid' variable".to_string(),
-                )
-            })?;
-
-        let process = ProcessMemory::new(pid as u32)?;
+        let backend = resolve_backend(step, context, "read_memory")?;
 
         // Читаем память
-        let data = process.read_bytes(address, size as usize)?;
+        let data = backend.read_bytes(address, size as usize)?;
 
         println!("[MEMORY] Read {} bytes from 0x{:x}", data.len(), address);
 
@@ -189,15 +90,7 @@ impl WriteMemoryStep {
 
 impl StepExecutor for WriteMemoryStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        let address = step
-            .parameters
-            .get("address")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "WriteMemory step requires 'address' parameter".to_string(),
-                )
-            })?;
+        let address = resolve_address_param(step, context, "write_memory")?;
 
         let data_hex = step
             .parameters
@@ -206,34 +99,25 @@ impl StepExecutor for WriteMemoryStep {
             .ok_or_else(|| {
                 FrameworkError::StepError("WriteMemory step requires 'data' parameter".to_string())
             })?;
+        let data_hex = context.interpolate_string(data_hex);
+        let compact_hex: String = data_hex.chars().filter(|c| !c.is_whitespace()).collect();
 
         // Декодируем hex
-        let data = hex::decode(data_hex.trim())
+        let data = hex::decode(&compact_hex)
             .map_err(|e| FrameworkError::StepError(format!("Invalid hex data: {}", e)))?;
 
-        // Получаем PID
-        let pid = step
-            .parameters
-            .get("pid")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                context
-                    .get_variable("last_pid")
-                    .ok()
-                    .and_then(|v| v.as_i64())
-            })
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "WriteMemory step requires 'pid' parameter or 'last_pid' variable".to_string(),
-                )
-            })?;
-
-        let process = ProcessMemory::new(pid as u32)?;
+        let backend = resolve_backend(step, context, "write_memory")?;
 
         // Записываем в память
-        process.write_bytes(address as u64, &data)?;
+        backend.write_bytes(address, &data)?;
 
         println!("[MEMORY] Wrote {} bytes to 0x{:x}", data.len(), address);
+
+        if let Some(save_to) = step.parameters.get("save_to").and_then(|v| v.as_str()) {
+            let out_path = context.interpolate_string(save_to);
+            backend.save_to_file(std::path::Path::new(&out_path))?;
+            println!("[MEMORY] Saved patched binary to {}", out_path);
+        }
 
         Ok(())
     }
@@ -270,27 +154,10 @@ impl MemoryInfoStep {
 
 impl StepExecutor for MemoryInfoStep {
     fn execute(&self, step: &StepConfig, context: &mut ExecutionContext) -> Result<()> {
-        // Получаем PID
-        let pid = step
-            .parameters
-            .get("pid")
-            .and_then(|v| v.as_i64())
-            .or_else(|| {
-                context
-                    .get_variable("last_pid")
-                    .ok()
-                    .and_then(|v| v.as_i64())
-            })
-            .ok_or_else(|| {
-                FrameworkError::StepError(
-                    "MemoryInfo step requires 'pid' parameter or 'last_pid' variable".to_string(),
-                )
-            })?;
+        let backend = resolve_backend(step, context, "memory_info")?;
+        let regions = backend.get_memory_regions()?;
 
-        let process = ProcessMemory::new(pid as u32)?;
-        let regions = process.get_memory_regions()?;
-
-        println!("[MEMORY] Memory regions for {}:", process.get_name());
+        println!("[MEMORY] Memory regions for {}:", backend.get_name());
         println!("[MEMORY] Total regions: {}", regions.len());
 
         let total_size: usize = regions.iter().map(|r| r.size).sum();

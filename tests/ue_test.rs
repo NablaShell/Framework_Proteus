@@ -115,9 +115,9 @@ fn test_ue_scanner_patterns() {
     let scanner2 = AobScanner::new(GOBJECTS_PATTERN).unwrap();
     let scanner3 = AobScanner::new(GWORLD_PATTERN).unwrap();
     
-    assert!(scanner1.len() > 0);
-    assert!(scanner2.len() > 0);
-    assert!(scanner3.len() > 0);
+    assert!(!scanner1.is_empty());
+    assert!(!scanner2.is_empty());
+    assert!(!scanner3.is_empty());
 }
 
 #[test]
